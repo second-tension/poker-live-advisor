@@ -422,10 +422,7 @@ export function classifyPipShape(
     return c > 0 ? s / c : 0;
   };
 
-  // Measure center-top dip AND bottom-lobe pinch for club vs spade!
-  // On PokerStars 2-color deck:
-  // - Spade (♠) is a single pointed spear on top (`topWidth` small) widening to a smooth rounded belly around `50%-72%` (`midWidth >= upperLobe`) and narrowing to a small stem at bottom (`lowWidth` small).
-  // - Club (♣) has 3 distinct circular lobes: a round top lobe (`topWidth` medium, ~0.35-0.55) AND two wide side lobes lower down (`55%-78%`) separated by a visible horizontal waist pinch (`30%-42%`) OR flat wide bottom lobes (`avgWidthInSlice(0.50, 0.72)` > `0.78`)!
+  // Measure center-top dip AND bottom-lobe pinch for club vs spade, and diamond vs heart!
   const midX = Math.floor((box.x0 + box.x1) / 2);
   let centerEmptyTopRows = 0;
   const checkTopRows = Math.max(2, Math.floor(bh * 0.2));
@@ -448,40 +445,46 @@ export function classifyPipShape(
   const lowWidth = avgWidthInSlice(0.75, 0.92);
 
   if (colorFamily === 'red') {
-    const hasTopCleft = centerEmptyTopRows >= Math.max(1, Math.floor(checkTopRows * 0.4));
-    // Diamond (♦) tapers to a single narrow tip at top AND bottom and peaks in width around vertical middle (0.38..0.62);
-    // Heart (♥) is broad across the upper lobes (0.12..0.32) with a top center cleft and tapers to a bottom point.
-    const isNarrowTipDiamond = topTipWidth < 0.34 && lowWidth < 0.42 && midWidth > topWidth * 1.18 && maxRowY >= 0.36 && maxRowY <= 0.64;
+    const hasTopCleft = centerEmptyTopRows >= Math.max(1, Math.floor(checkTopRows * 0.45));
+    // Diamond (♦) tapers at top AND bottom (`topWidth < midWidth * 0.85` AND `lowWidth < midWidth * 0.85`), peaking near vertical middle (0.32..0.68).
+    // Heart (♥) is top-heavy (`topWidth > lowWidth * 1.35`, peaking in upper half `maxRowY <= 0.42`) with a visible center-top cleft.
+    const isDiamondShape =
+      topTipWidth < 0.45 &&
+      lowWidth < 0.52 &&
+      midWidth >= topWidth * 1.08 &&
+      maxRowY >= 0.30 &&
+      maxRowY <= 0.70;
     const heartScore =
-      (hasTopCleft && !isNarrowTipDiamond ? 2.4 : 0) +
-      (topWidth > lowWidth * 1.45 ? 1.5 : 0) +
-      (maxRowY < 0.42 ? 1.5 : 0);
+      (hasTopCleft && !isDiamondShape ? 2.8 : 0) +
+      (topWidth > lowWidth * 1.35 ? 1.8 : 0) +
+      (maxRowY < 0.36 && topWidth >= 0.52 ? 1.6 : 0);
     const diamondScore =
-      (isNarrowTipDiamond ? 3.5 : 0) +
-      (Math.abs(topWidth - lowWidth) < 0.20 ? 1.5 : 0) +
-      (midWidth > topWidth * 1.35 && midWidth > lowWidth * 1.35 ? 2.0 : 0) +
-      (maxRowY >= 0.40 && maxRowY <= 0.60 ? 1.5 : 0);
+      (isDiamondShape ? 3.6 : 0) +
+      (Math.abs(topWidth - lowWidth) < 0.28 ? 1.6 : 0) +
+      (midWidth > topWidth * 1.15 && midWidth > lowWidth * 1.15 ? 2.0 : 0) +
+      (maxRowY >= 0.34 && maxRowY <= 0.66 ? 1.5 : 0);
 
     return heartScore > diamondScore ? 'h' : 'd';
   }
 
   // On 2-color PokerStars pips, differentiate Spade (sharp triangular tip, monotonic widening to lower-mid belly)
-  // vs Club (blunt rounded top lobe + lower horizontal waist/cleft).
-  const upperPinch = avgWidthInSlice(0.30, 0.42);
-  const upperLobe = avgWidthInSlice(0.12, 0.25);
+  // vs Club (blunt rounded top lobe + lower horizontal waist/cleft, OR wide lower-side lobes at 52%-78%).
+  const upperPinch = avgWidthInSlice(0.28, 0.44);
+  const upperLobe = avgWidthInSlice(0.10, 0.25);
   const topSlope = upperLobe - topTipWidth; // Spade grows sharply from tiny tip; Club is already round near top
-  const hasClubWaist = upperLobe > 0.26 && upperPinch <= upperLobe * 0.99 && lowBellyWidth > upperPinch * 1.08;
-  const isBluntTop = topTipWidth >= 0.24 || (upperLobe >= 0.44 && topSlope < 0.24);
+  const hasClubWaist = upperLobe > 0.24 && upperPinch <= upperLobe * 1.02 && lowBellyWidth > upperPinch * 1.05;
+  const isBluntTop = topTipWidth >= 0.22 || (upperLobe >= 0.40 && topSlope < 0.26);
 
   const spadeScore =
-    (topTipWidth < 0.22 ? 2.2 : 0) +
-    (topSlope >= 0.22 && !hasClubWaist ? 1.5 : 0) +
-    (maxRowY >= 0.45 && maxRowY <= 0.68 && !isBluntTop ? 1 : 0) +
-    (!hasClubWaist ? 1.5 : 0);
+    (topTipWidth < 0.20 ? 2.0 : 0) +
+    (topSlope >= 0.24 && !hasClubWaist ? 1.5 : 0) +
+    (maxRowY >= 0.48 && maxRowY <= 0.68 && !isBluntTop ? 1.0 : 0) +
+    (!hasClubWaist && !isBluntTop ? 1.5 : 0);
   const clubScore =
     (hasClubWaist ? 2.8 : 0) +
-    (isBluntTop ? 2.0 : 0) +
-    (topWidth >= 0.36 ? 1.0 : 0);
+    (isBluntTop ? 2.2 : 0) +
+    (topWidth >= 0.34 ? 1.2 : 0) +
+    (lowBellyWidth >= 0.78 && upperPinch < lowBellyWidth * 0.85 ? 1.2 : 0);
 
   return clubScore > spadeScore ? 'c' : 's';
 }
@@ -1220,10 +1223,10 @@ export async function readCardRoiWithDebug(
     };
   }
 
-  // On hero_2 (right overlapped card), skip the leftmost 3px to avoid dark border shadows from hero_1 leaking in.
+  // On hero_2 (right overlapped card), skip only the leftmost 1-2px border shadow from hero_1 so tight overlaps never clip rank!
   const isHeroLeftSlice = roi.id === 'hero_1';
-  const startX = roi.id === 'hero_2' ? Math.min(4, Math.floor(cropped.width * 0.04)) : 0;
-  const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroLeftSlice ? 0.94 : 0.54)) - startX);
+  const startX = roi.id === 'hero_2' ? Math.min(2, Math.floor(cropped.width * 0.015)) : 0;
+  const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroLeftSlice ? 0.94 : 0.56)) - startX);
   const cornerH = Math.max(16, Math.floor(cropped.height * (roi.category === 'hero_card' ? 0.58 : 0.56)));
   const cornerImg = cctx.getImageData(startX, 0, cornerW, cornerH);
   const { mask, width, height } = extractForegroundMask(cornerImg);
@@ -1286,7 +1289,7 @@ export async function readCardRoiWithDebug(
       : rankBand;
 
   const pipBox =
-    validBands.length >= 2
+    validBands.length >= 2 && validBands[1].y1 - validBands[1].y0 + 1 >= Math.max(6, Math.floor(height * 0.14))
       ? validBands[1]
       : validBands.length === 1 && bandWidth > bandHeight * 1.45
         ? { ...rankBand, x0: rankBand.x0 + Math.floor(bandWidth * 0.52) }
@@ -1503,16 +1506,42 @@ export async function readCardRoiWithDebug(
     sctx.drawImage(cropped, startX, 0, cornerW, cornerH, 0, 0, cornerW, cornerH);
   }
 
-  // If pipBox wasn't cleanly found via vertical bands, scan the lower half of the corner for a pip
-  const resolvedPipBox =
-    pipBox ??
-    findTightForegroundBox(mask, width, height, {
+  // If pipBox wasn't cleanly found via vertical bands (e.g. rank+suit merged into 1 tall band because a stray pixel bridged the row gap,
+  // or `rankBand` included both rank and suit), split `rankBand` vertically at its thinnest horizontal row-saddle (`42%..68%` of `rankBand` height)
+  // before falling back to scanning below `finalRankBox.y1`!
+  const resolvedPipBox = (() => {
+    if (pipBox) return pipBox;
+    const belowRank = findTightForegroundBox(mask, width, height, {
       x0: Math.max(0, finalRankBox.x0 - 3),
       y0: Math.min(height - 1, finalRankBox.y1 + 2),
       x1: Math.min(width - 1, finalRankBox.x1 + 6),
       y1: height - 1,
-    }) ??
-    undefined;
+    });
+    if (belowRank && belowRank.y1 - belowRank.y0 + 1 >= 6) return belowRank;
+    // Rank+pip merged into `finalRankBox`? Find the thinnest row in the middle of `finalRankBox` and take the bottom half as pip!
+    const rh = finalRankBox.y1 - finalRankBox.y0 + 1;
+    if (rh >= 20) {
+      let minRowHits = Number.MAX_SAFE_INTEGER;
+      let splitY = finalRankBox.y0 + Math.floor(rh * 0.52);
+      for (let y = finalRankBox.y0 + Math.floor(rh * 0.38); y <= finalRankBox.y0 + Math.floor(rh * 0.66); y++) {
+        let rowHits = 0;
+        for (let x = finalRankBox.x0; x <= finalRankBox.x1; x++) {
+          if (mask[y * width + x]) rowHits++;
+        }
+        if (rowHits < minRowHits) {
+          minRowHits = rowHits;
+          splitY = y;
+        }
+      }
+      return findTightForegroundBox(mask, width, height, {
+        x0: Math.max(0, finalRankBox.x0 - 2),
+        y0: Math.min(height - 1, splitY + 1),
+        x1: Math.min(width - 1, finalRankBox.x1 + 4),
+        y1: finalRankBox.y1,
+      }) ?? undefined;
+    }
+    return undefined;
+  })();
 
   // When `bands.length === 1` on a wide corner crop (e.g. `3♠` on tilted Hero Card 2 where `3` and `♠` sit slightly side-by-side or only 1 band was merged),
   // NEVER slice vertically if `bandHeight` is small, and when `resolvedPipBox` is resolved, make sure we don't include a neighbor card's shadow!

@@ -196,28 +196,33 @@ function findHeroCardSeam(canvas: HTMLCanvasElement, merged: PixelRect): number 
   ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, dw, dh);
   const data = ctx.getImageData(0, 0, dw, dh).data;
 
-  // Scan columns from 32% to 52% of merged card blob; Card 2's left border is a near-vertical dark line
-  // starting near Card 2's top (`y = 0.14..0.90`). Scanning `x = 0.27` could latch onto Card 1's rank/pip (`10♠` `'0'`/`'♠'`)!
-  // Also require the seam pixel itself to be genuinely dark (`lum < 130` or flanked by bright white `lum > 190` on the right)!
+  // Card 2's left border is a vertical dark line running through BOTH the upper half AND the lower half (y = 0.50..0.90),
+  // whereas Card 1's rank/suit ('10', '4', '♠') only exist in y = 0.05..0.50!
+  // Requiring lower-half continuity lets us scan safely all the way down to x = 0.20 for tight 70%-overlapped hands like 4♦ 5♣!
   let bestCol = -1;
   let bestScore = -1;
-  const xStart = Math.floor(dw * 0.34);
+  const xStart = Math.floor(dw * 0.20);
   const xEnd = Math.floor(dw * 0.52);
   for (let x = xStart; x <= xEnd; x++) {
-    let darkHits = 0;
+    let upperDark = 0;
+    let lowerDark = 0;
     let rightWhiteHits = 0;
     for (let y = Math.floor(dh * 0.14); y < Math.floor(dh * 0.90); y++) {
       const idx = (y * dw + x) * 4;
       const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-      if (lum < 155) darkHits++;
+      if (lum < 172) {
+        if (y < dh * 0.50) upperDark++;
+        else lowerDark++;
+      }
       if (x + 2 < dw) {
         const rIdx = (y * dw + x + 2) * 4;
         const rLum = 0.299 * data[rIdx] + 0.587 * data[rIdx + 1] + 0.114 * data[rIdx + 2];
-        if (rLum >= 195) rightWhiteHits++;
+        if (rLum >= 190) rightWhiteHits++;
       }
     }
+    const darkHits = upperDark + lowerDark;
     const score = darkHits * 2 + rightWhiteHits;
-    if (darkHits >= dh * 0.38 && score > bestScore) {
+    if (lowerDark >= dh * 0.16 && darkHits >= dh * 0.34 && score > bestScore) {
       bestScore = score;
       bestCol = x;
     }
@@ -521,12 +526,12 @@ export function detectDealerSeatOnTable(
   //    Why did `Seat 6` (`Seat 5`) get Dealer in screenshot? Because `Seat 5` zone had `x: feltX + 0.70, y: feltY + 0.50` and hit the bright-white/red `marco365908` avatar/clover/red-card-backs!
   //    Fix: Check that the white+red dealer puck is INSIDE a small 14x14px compact disc (NOT scattered white+red card backs!), AND tighten `seatDealerSearch` zones to the inner felt arc!
   const seatDealerSearch: Array<{ seat: number; x: number; y: number; w: number; h: number }> = [
-    { seat: 0, x: feltX + feltW * 0.54, y: feltY + feltH * 0.68, w: feltW * 0.14, h: feltH * 0.22 },
-    { seat: 1, x: feltX + feltW * 0.08, y: feltY + feltH * 0.56, w: feltW * 0.16, h: feltH * 0.22 },
-    { seat: 2, x: feltX + feltW * 0.08, y: feltY + feltH * 0.22, w: feltW * 0.16, h: feltH * 0.22 },
-    { seat: 3, x: feltX + feltW * 0.28, y: Math.max(0, feltY - feltH * 0.06), w: feltW * 0.22, h: feltH * 0.24 },
-    { seat: 4, x: feltX + feltW * 0.72, y: feltY + feltH * 0.22, w: feltW * 0.16, h: feltH * 0.22 },
-    { seat: 5, x: feltX + feltW * 0.72, y: feltY + feltH * 0.52, w: feltW * 0.16, h: feltH * 0.22 },
+    { seat: 0, x: feltX + feltW * 0.56, y: feltY + feltH * 0.70, w: feltW * 0.14, h: feltH * 0.22 },
+    { seat: 1, x: feltX + feltW * 0.14, y: feltY + feltH * 0.58, w: feltW * 0.15, h: feltH * 0.20 },
+    { seat: 2, x: feltX + feltW * 0.14, y: feltY + feltH * 0.24, w: feltW * 0.15, h: feltH * 0.20 },
+    { seat: 3, x: feltX + feltW * 0.28, y: Math.max(0, feltY - feltH * 0.08), w: feltW * 0.20, h: feltH * 0.24 },
+    { seat: 4, x: feltX + feltW * 0.72, y: Math.max(0, feltY - feltH * 0.04), w: feltW * 0.20, h: feltH * 0.26 },
+    { seat: 5, x: feltX + feltW * 0.68, y: feltY + feltH * 0.52, w: feltW * 0.16, h: feltH * 0.22 },
   ];
 
   let bestSeat: number | null = null;
@@ -541,21 +546,40 @@ export function detectDealerSeatOnTable(
     // PokerStars dealer puck is a compact white+red disc (`redHits >= 1 && whiteHits >= 2`), rejecting huge bright areas (cards/avatars)
     let redHits = 0;
     let whiteHits = 0;
+    let sumRedX = 0;
+    let sumRedY = 0;
+    let sumWhiteX = 0;
+    let sumWhiteY = 0;
     for (let y = y0; y <= y1; y++) {
       for (let x = x0; x <= x1; x++) {
         const i = (y * dw + x) * 4;
         const r = data[i];
         const g = data[i + 1];
         const b = data[i + 2];
-        if (r > g + 35 && r > b + 35 && r >= 120) redHits++;
-        else if (r > 195 && g > 195 && b > 195) whiteHits++;
+        if (r > g + 35 && r > b + 35 && r >= 120) {
+          redHits++;
+          sumRedX += x;
+          sumRedY += y;
+        } else if (r > 190 && g > 190 && b > 190) {
+          whiteHits++;
+          sumWhiteX += x;
+          sumWhiteY += y;
+        }
       }
     }
     if (redHits >= 1 && redHits <= 18 && whiteHits >= 2 && whiteHits <= 28) {
-      const score = redHits * 3 + whiteHits;
-      if (score > bestScore) {
-        bestScore = score;
-        bestSeat = z.seat;
+      // Ensure white and red centroids are close together (a single Dealer puck, not red card back + white bet text far apart)
+      const rCx = sumRedX / redHits;
+      const rCy = sumRedY / redHits;
+      const wCx = sumWhiteX / whiteHits;
+      const wCy = sumWhiteY / whiteHits;
+      const dist = Math.hypot(rCx - wCx, rCy - wCy);
+      if (dist <= 4.5) {
+        const score = redHits * 3 + whiteHits - dist * 2;
+        if (score > bestScore) {
+          bestScore = score;
+          bestSeat = z.seat;
+        }
       }
     }
   }
@@ -686,7 +710,7 @@ export function autoAdaptRoisToFrame(
           h: Math.min(1 - (feltY + feltH * 0.72), feltH * 0.42),
         },
         fallbackStack: { x: feltX + feltW * 0.42, y: feltY + feltH * 0.90, w: feltW * 0.18, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.40, y: feltY + feltH * 0.65, w: feltW * 0.22, h: feltH * 0.13 },
+        bet: { x: feltX + feltW * 0.38, y: feltY + feltH * 0.66, w: feltW * 0.24, h: feltH * 0.18 },
       },
       {
         seat: 1,
@@ -741,7 +765,7 @@ export function autoAdaptRoisToFrame(
           h: feltH * 0.38,
         },
         fallbackStack: { x: Math.min(0.84, feltX + feltW * 0.84), y: feltY + feltH * 0.64, w: feltW * 0.17, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.62, y: feltY + feltH * 0.57, w: feltW * 0.21, h: feltH * 0.15 },
+        bet: { x: feltX + feltW * 0.62, y: feltY + feltH * 0.56, w: feltW * 0.22, h: feltH * 0.22 },
       },
     ];
 
@@ -796,20 +820,27 @@ export function autoAdaptRoisToFrame(
       const mergedBox: PixelRect = { x0: ux0, y0: uy0, x1: ux1, y1: uy1, w: uw, h: uh, area: largest.area };
       // Expected left edge of Card 2 from true card aspect ratio (`cardPxW ≈ 0.70 * cardPxH`),
       // refined by dark-seam search inside `[0.27 .. 0.48]` of the cluster!
-      const geomFrac = Math.max(0.32, Math.min(0.48, (uwPx - uh * 0.70) / Math.max(0.001, uwPx)));
+      // Check `cluster` for Card 2's actual left edge: if `findCardComponentsInZone` found 2 separate components
+      // (because Card 2's dark left border separated Card 1 and Card 2 cleanly), use `rightCard.x0` directly!
+      // Otherwise use `findHeroCardSeam` / `geomFrac`!
+      const rightCard = cluster.find((c) => c.x0 >= ux0 + uw * 0.16 && c.area >= largest.area * 0.35);
+      const geomFrac = Math.max(0.20, Math.min(0.48, (uwPx - uh * 0.70) / Math.max(0.001, uwPx)));
       const seamFrac = findHeroCardSeam(canvas, mergedBox);
+      const rightCardFrac = rightCard ? (rightCard.x0 - ux0) / Math.max(0.001, uw) : null;
       const splitFrac =
-        seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.10 ? seamFrac : geomFrac;
-      const c2Start = ux0 + uw * Math.min(0.50, splitFrac + 0.025);
-      // Use card1's vertical top `uy0` for hero_1, and check if Card 2 starts slightly lower (`cluster` right component `y0`)
-      const rightCard = cluster.find((c) => c.x0 >= ux0 + uw * 0.25 && c.area >= largest.area * 0.35);
+        rightCardFrac !== null && rightCardFrac >= 0.16 && rightCardFrac <= 0.55
+          ? rightCardFrac
+          : seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.14
+            ? seamFrac
+            : geomFrac;
+      const c2Start = ux0 + uw * Math.max(0.16, Math.min(0.50, splitFrac - (rightCardFrac !== null ? 0.01 : -0.004)));
       const c2Y0 = rightCard ? Math.min(uy0 + uh * 0.14, Math.max(uy0, rightCard.y0)) : uy0;
       const c2H = rightCard ? Math.max(uh * 0.85, rightCard.h) : uh;
 
       setRoi('hero_1', {
         x: Math.max(0, ux0 - 0.004),
         y: Math.max(0, uy0 - 0.006),
-        w: Math.max(0.028, uw * (splitFrac - 0.004) + 0.004),
+        w: Math.max(0.022, uw * Math.max(0.18, splitFrac - 0.003) + 0.004),
         h: uh + 0.008,
       });
       setRoi('hero_2', {
