@@ -23,6 +23,7 @@ import {
   Sliders,
   RotateCcw,
   Radio,
+  Upload,
 } from 'lucide-react';
 
 export const ROI_STORAGE_KEY = 'poker_live_advisor_rois_v9';
@@ -65,8 +66,14 @@ export function App() {
   const screenReaderRef = useRef(new ScreenTableReader());
   const captureVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const fileVideoRef = useRef<HTMLVideoElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const hiddenCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const loadedVideoUrlRef = useRef<string | null>(null);
+  const [loadedVideoName, setLoadedVideoName] = useState<string | null>(null);
+  const [loadedImageUrl, setLoadedImageUrl] = useState<string | null>(null);
+  const [lastDiagnosticSummary, setLastDiagnosticSummary] = useState<string | null>(null);
   const lastAutoAdaptAtRef = useRef<number>(0);
   const roisRef = useRef<RoiBox[]>(rois);
   roisRef.current = rois;
@@ -104,6 +111,18 @@ export function App() {
     if (previewVideoRef.current) {
       previewVideoRef.current.srcObject = null;
     }
+    if (fileVideoRef.current) {
+      fileVideoRef.current.pause();
+    }
+    if (loadedVideoUrlRef.current) {
+      URL.revokeObjectURL(loadedVideoUrlRef.current);
+      loadedVideoUrlRef.current = null;
+    }
+    setLoadedVideoName(null);
+    setLoadedImageUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
     setHasStream(false);
     setStatusMessage('Registrazione fermata. Premi Play per riprendere.');
   }, []);
@@ -143,26 +162,19 @@ export function App() {
     }
   }, [stopRecording]);
 
-  const runScreenScan = useCallback(
-    async (forceFullScan = false) => {
-      const video = captureVideoRef.current;
-      if (!video || video.readyState < 2 || video.videoWidth === 0) {
-        if (forceFullScan) {
-          setStatusMessage('Stream video in inizializzazione... attendo il primo frame.');
-        }
-        return;
-      }
-
+  const runSourceScan = useCallback(
+    async (source: HTMLVideoElement | HTMLImageElement, w: number, h: number, forceFullScan = false) => {
+      if (w === 0 || h === 0) return;
       if (!hiddenCanvasRef.current) {
         hiddenCanvasRef.current = document.createElement('canvas');
       }
       const canvas = hiddenCanvasRef.current;
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
+      canvas.width = w;
+      canvas.height = h;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
 
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      ctx.drawImage(source, 0, 0, w, h);
 
       let activeRois = roisRef.current;
       let forceDueToAdapt = forceFullScan;
@@ -170,8 +182,6 @@ export function App() {
       let nextDealerSeat = dealerSeatRef.current;
 
       const now = Date.now();
-      // Run lightweight auto-layout check: full bounds + card detection every 250ms ONLY when cards/table could have changed,
-      // and ALWAYS immediately re-adapt if Hero/Board cards appear or clear!
       const adapted = autoAdaptRoisToFrame(canvas, activeRois);
       if (adapted.bounds.confidence >= 0.7) {
         activeSeats = detectActiveSeats(canvas, adapted.bounds);
@@ -215,12 +225,63 @@ export function App() {
       if (scanResult) {
         setLastScanLatencyMs(scanResult.latencyMs);
         ingestSnapshot(scanResult.snapshot);
+        const heroTxt = scanResult.snapshot.heroCards.map((c) => c.rank + c.suit).join(' ') || '-';
+        const boardTxt = scanResult.snapshot.boardCards.map((c) => c.rank + c.suit).join(' ') || '-';
+        const cardDbg = scanResult.cardDebugs
+          .filter((d) => d.roiId.startsWith('hero'))
+          .map((d) => {
+            const r = activeRois.find((x) => x.id === d.roiId);
+            return `${d.roiId}: raw="${d.rawRankText}" (${d.confidence}%) -> ${d.detectedCard ? d.detectedCard.rank + d.detectedCard.suit : 'null'} [x=${r?.x.toFixed(3)},y=${r?.y.toFixed(3)},w=${r?.w.toFixed(3)},h=${r?.h.toFixed(3)}]`;
+          })
+          .join(' | ');
+        setLastDiagnosticSummary(
+          `Res=${w}x${h} | TableConf=${adapted.bounds.confidence.toFixed(2)} | HeroDet=${adapted.detectedHeroCards} | ${cardDbg || 'no hero debug'}`,
+        );
         setStatusMessage(
-          `Hero: ${scanResult.snapshot.heroCards.map((c) => c.rank + c.suit).join(' ') || '-'} | Board: ${scanResult.snapshot.boardCards.map((c) => c.rank + c.suit).join(' ') || '-'} | Pot: €${scanResult.snapshot.pot.toFixed(2)} (${scanResult.latencyMs}ms)`,
+          `Hero: ${heroTxt} | Board: ${boardTxt} | Pot: €${scanResult.snapshot.pot.toFixed(2)} (${scanResult.latencyMs}ms)`,
         );
       }
     },
     [saveRois, smallBlind, bigBlind, handNumber, fourColorDeck, ingestSnapshot],
+  );
+
+  const runScreenScan = useCallback(
+    async (forceFullScan = false) => {
+      const video = loadedVideoName ? fileVideoRef.current : captureVideoRef.current;
+      if (!video || video.readyState < 2 || video.videoWidth === 0) {
+        if (forceFullScan) {
+          setStatusMessage('Stream video in inizializzazione... attendo il primo frame.');
+        }
+        return;
+      }
+      await runSourceScan(video, video.videoWidth, video.videoHeight, forceFullScan);
+    },
+    [loadedVideoName, runSourceScan],
+  );
+
+  const handleLoadMediaFile = useCallback(
+    async (file: File) => {
+      stopRecording();
+      screenReaderRef.current.resetCache();
+      warmupOcrWorkers();
+      const url = URL.createObjectURL(file);
+      if (file.type.startsWith('image/')) {
+        const img = new Image();
+        img.onload = async () => {
+          setLoadedImageUrl(url);
+          setHasStream(true);
+          await runSourceScan(img, img.naturalWidth, img.naturalHeight, true);
+        };
+        img.src = url;
+        return;
+      }
+      loadedVideoUrlRef.current = url;
+      setLoadedVideoName(file.name);
+      setHasStream(true);
+      setIsRecording(true);
+      setStatusMessage(`Riproduzione video test: ${file.name} (120ms · Zero-OCR Engine)`);
+    },
+    [stopRecording, runSourceScan],
   );
 
   // Sync MediaStream into live preview <video> whenever stream starts
@@ -401,6 +462,30 @@ export function App() {
               </button>
             )}
 
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="video/*,image/*"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) {
+                  void handleLoadMediaFile(file);
+                }
+                e.currentTarget.value = '';
+              }}
+            />
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center gap-1 px-2.5 py-2 rounded-xl text-xs font-semibold border bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800 transition cursor-pointer"
+              title="Carica un video o uno screenshot locale del tavolo per testarlo direttamente nel browser"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              Test Video/Foto
+            </button>
+
             <button
               type="button"
               onClick={() => setShowOverlayBoxes((v) => !v)}
@@ -437,8 +522,29 @@ export function App() {
               autoPlay
               playsInline
               muted
-              className={`w-full h-full object-contain ${hasStream ? 'block' : 'hidden'}`}
+              className={`w-full h-full object-contain ${hasStream && !loadedVideoName ? 'block' : 'hidden'}`}
             />
+            {loadedVideoName && loadedVideoUrlRef.current && (
+              <video
+                ref={fileVideoRef}
+                src={loadedVideoUrlRef.current}
+                autoPlay
+                controls
+                loop
+                playsInline
+                muted
+                onLoadedData={() => {
+                  void runScreenScan(true);
+                }}
+                onSeeked={() => {
+                  void runScreenScan(true);
+                }}
+                className="w-full h-full object-contain block"
+              />
+            )}
+            {loadedImageUrl && !loadedVideoName && (
+              <img src={loadedImageUrl} alt="Test frame" className="w-full h-full object-contain block" />
+            )}
             {!hasStream && (
               <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-4 text-slate-400">
                 <p className="text-sm font-semibold text-slate-200">
@@ -468,6 +574,20 @@ export function App() {
               </div>
             )}
           </div>
+          {lastDiagnosticSummary && (
+            <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-slate-950/90 border border-slate-800 text-[11px] font-mono text-slate-300 flex items-center justify-between gap-2 overflow-x-auto">
+              <span className="truncate">{lastDiagnosticSummary}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(lastDiagnosticSummary);
+                }}
+                className="shrink-0 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] cursor-pointer"
+              >
+                Copia diag
+              </button>
+            </div>
+          )}
         </section>
 
         {/* 2. Operational Advice + Live Table State DIRECTLY BELOW the capture box */}
