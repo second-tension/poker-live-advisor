@@ -857,17 +857,7 @@ export async function readCardRoiWithDebug(
   const cornerH = Math.max(16, Math.floor(cropped.height * (roi.category === 'hero_card' ? 0.58 : 0.56)));
   const cornerImg = cctx.getImageData(0, 0, cornerW, cornerH);
   const { mask, width, height } = extractForegroundMask(cornerImg);
-  // When `roi.category === 'board_card'` or `'hero_card'`, outer padding around the card can include dark green felt or dark card borders,
-  // which drags `computeOtsuThreshold` down to ~110 and can swallow dark red/anti-aliased text or merge outer felt into the mask!
-  // Fix: Zero out dark green felt / outer dark frame pixels BEFORE computing Otsu on white cards (`!isInverted`),
-  // OR compute Otsu using ONLY pixels with `lum >= 95` when `!isInverted`? Wait: black card text (`7`, `♣`, `♠`) has `lum ~ 20..80`!
-  // Instead, simply zero out pixels on the outer dark-felt frame (connected to outer border with `lum < 120` or green felt `g > r + 10`)!
-  // Even simpler and exact: in `readCardRoiWithDebug`, after `extractForegroundMask(cornerImg)`, flood-fill clear any `1`-pixels connected to the outer 1px border of `cornerImg`!
-  // Because `stripBorderArtifacts` clears the 1px outer frame, wait: if the dark felt outside the rounded card corner is 5px thick at `(x=0..4, y=0..4)`, clearing ONLY 1px leaves a 4px dark triangle at the top-left rounded corner of the card (`4♥`, `7♣`, `10♥`)!!
-  // LOOK AT `Flop 1`, `Flop 2`, `Flop 3` IN THE SCREENSHOT!!
-  // Every playing card has **ROUNDED CORNERS** AND dark felt outside `(x=0..3, y=0..3)`!
-  // When `Flop 1` ROI starts `-0.004` outside the card, the top-left corner `(0..5, 0..5)` of `cornerImg` has **DARK FELT + DARK BORDER (`lum < 110`)**!
-  // Flood-filling from the 4 edges (`x=0, y=0, x=w-1, y=h-1`) through dark/mask pixels removes 100% of the outer dark felt & card border shadow WITHOUT ever touching the card rank/pip inside the white card margin!!
+  // Flood-fill clear outer felt/card-border noise touching the edges of the corner crop
   const clearConnectedBorderMask = (m: Uint8Array, w: number, h: number) => {
     const q = new Int32Array(w * h);
     let head = 0;
