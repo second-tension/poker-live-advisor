@@ -121,15 +121,17 @@ function getTemplates(): RankTemplate[] {
     }
   }
 
-  // Also add narrower condensed PokerStars-style '10' template (tight kerning between 1 and 0)
-  const tight10 = renderTight10Template();
+  // Add PokerStars condensed '10' template (narrower kerning where '1' and '0' nearly touch)
+  const tight10 = renderTight10Template(16);
   if (tight10) templates.push({ rank: 'T', ...tight10 });
+  const touch10 = renderTight10Template(13);
+  if (touch10) templates.push({ rank: 'T', ...touch10 });
 
   cachedTemplates = templates;
   return templates;
 }
 
-function renderTight10Template(): {
+function renderTight10Template(zeroOffset = 16): {
   bitmap: Uint8Array;
   aspectRatio: number;
   fillRatio: number;
@@ -146,7 +148,7 @@ function renderTight10Template(): {
   ctx.font = 'bold 44px Arial, sans-serif';
   ctx.textBaseline = 'top';
   ctx.fillText('1', 6, 8);
-  ctx.fillText('0', 24, 8);
+  ctx.fillText('0', 6 + zeroOffset, 8);
   const img = ctx.getImageData(0, 0, 64, 64);
   const mask = new Uint8Array(64 * 64);
   let x0 = 64;

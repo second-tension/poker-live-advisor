@@ -196,24 +196,33 @@ function findHeroCardSeam(canvas: HTMLCanvasElement, merged: PixelRect): number 
   ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, dw, dh);
   const data = ctx.getImageData(0, 0, dw, dh).data;
 
-  // Scan columns from 27% to 48% of merged card blob; a card-edge shadow/border is dark continuously from near top to near bottom!
+  // Scan columns from 32% to 52% of merged card blob; Card 2's left border is a near-vertical dark line
+  // starting near Card 2's top (`y = 0.14..0.90`). Scanning `x = 0.27` could latch onto Card 1's rank/pip (`10♠` `'0'`/`'♠'`)!
+  // Also require the seam pixel itself to be genuinely dark (`lum < 130` or flanked by bright white `lum > 190` on the right)!
   let bestCol = -1;
-  let bestDarkHits = -1;
-  const xStart = Math.floor(dw * 0.27);
-  const xEnd = Math.floor(dw * 0.48);
+  let bestScore = -1;
+  const xStart = Math.floor(dw * 0.34);
+  const xEnd = Math.floor(dw * 0.52);
   for (let x = xStart; x <= xEnd; x++) {
     let darkHits = 0;
-    for (let y = Math.floor(dh * 0.10); y < Math.floor(dh * 0.90); y++) {
+    let rightWhiteHits = 0;
+    for (let y = Math.floor(dh * 0.14); y < Math.floor(dh * 0.90); y++) {
       const idx = (y * dw + x) * 4;
       const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-      if (lum < 165) darkHits++;
+      if (lum < 155) darkHits++;
+      if (x + 2 < dw) {
+        const rIdx = (y * dw + x + 2) * 4;
+        const rLum = 0.299 * data[rIdx] + 0.587 * data[rIdx + 1] + 0.114 * data[rIdx + 2];
+        if (rLum >= 195) rightWhiteHits++;
+      }
     }
-    if (darkHits > bestDarkHits) {
-      bestDarkHits = darkHits;
+    const score = darkHits * 2 + rightWhiteHits;
+    if (darkHits >= dh * 0.38 && score > bestScore) {
+      bestScore = score;
       bestCol = x;
     }
   }
-  if (bestCol < 0 || bestDarkHits < dh * 0.45) return null;
+  if (bestCol < 0) return null;
   return bestCol / dw;
 }
 
@@ -647,14 +656,22 @@ export function autoAdaptRoisToFrame(
     // - Left/right nameplates sit OUTSIDE or straddling the outer felt edge! If `search` only starts at `feltX + feltW*0.78`,
     //   a nameplate starting at `feltX + feltW*0.74` or extending slightly outside the felt gets clipped!
     // - And for Bets: PokerStars puts bet chips + text INWARD toward the felt center (`x` near `0.20..0.33` on left, `0.62..0.76` on right, `0.48..0.60` at bottom right of Hero cards).
-  // Note: when detectTableBounds finds the green oval, Seat 1..5 nameplates sit outside or straddling the outer oval!
+  const heroActionBtnZone = null;
+  void heroActionBtnZone;
   // In PokerStars Acamar VI (and standard 6-max):
   // - Seat 1 (Bottom-Left, e.g. Horseblak70) sits around `x = feltX - 0.14*feltW .. feltX + 0.16*feltW`, `y = feltY + 0.56*feltH .. feltY + 0.92*feltH`!
   // - Seat 2 (Top-Left, e.g. VC_kings) sits around `x = feltX - 0.14*feltW .. feltX + 0.18*feltW`, `y = feltY + 0.08*feltH .. feltY + 0.44*feltH`!
   // - Seat 3 (Top-Center, e.g. Trispesso) sits around `y = feltY - 0.18*feltH .. feltY + 0.16*feltH`!
   // - Seat 4 (Top-Right, e.g. Empty Seat) sits around `x = feltX + 0.80*feltW .. feltX + 1.16*feltW`, `y = feltY + 0.08*feltH .. feltY + 0.44*feltH`!
   // - Seat 5 (Bottom-Right, e.g. marco365908) sits around `x = feltX + 0.78*feltW .. feltX + 1.16*feltW`, `y = feltY + 0.52*feltH .. feltY + 0.92*feltH`!
-  const seatZones: Array<{
+    // PokerStars Seat 0 bet (`€0.02` + blue chip) sits ABOVE-LEFT of FeedBett nameplate (`x = feltX + 0.40..0.62`, `y = feltY + 0.64..0.78`)
+    // Opponent bets sit INWARD on the green felt:
+    // - Seat 1 (`ABO3HIRO1`, bottom-left): `x = feltX + 0.14..0.34, y = feltY + 0.56..0.72`
+    // - Seat 2 (`Vechooo`, top-left): `x = feltX + 0.14..0.34, y = feltY + 0.28..0.44`
+    // - Seat 3 (`MecciuMecciu`, top-center): `x = feltX + 0.39..0.59, y = feltY + 0.08..0.22`
+    // - Seat 4 (`pitbull6927`, top-right): `x = feltX + 0.63..0.83, y = feltY + 0.28..0.44`
+    // - Seat 5 (`Panda9502`, bottom-right): `x = feltX + 0.62..0.83, y = feltY + 0.58..0.74`
+    const seatZones: Array<{
       seat: number;
       search: { x: number; y: number; w: number; h: number };
       fallbackStack: { x: number; y: number; w: number; h: number };
@@ -669,7 +686,7 @@ export function autoAdaptRoisToFrame(
           h: Math.min(1 - (feltY + feltH * 0.72), feltH * 0.42),
         },
         fallbackStack: { x: feltX + feltW * 0.42, y: feltY + feltH * 0.90, w: feltW * 0.18, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.42, y: feltY + feltH * 0.70, w: feltW * 0.22, h: feltH * 0.11 },
+        bet: { x: feltX + feltW * 0.40, y: feltY + feltH * 0.65, w: feltW * 0.22, h: feltH * 0.13 },
       },
       {
         seat: 1,
@@ -680,7 +697,7 @@ export function autoAdaptRoisToFrame(
           h: feltH * 0.36,
         },
         fallbackStack: { x: Math.max(0, feltX - feltW * 0.04), y: feltY + feltH * 0.68, w: feltW * 0.17, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.14, y: feltY + feltH * 0.56, w: feltW * 0.19, h: feltH * 0.11 },
+        bet: { x: feltX + feltW * 0.12, y: feltY + feltH * 0.52, w: feltW * 0.23, h: feltH * 0.17 },
       },
       {
         seat: 2,
@@ -691,7 +708,7 @@ export function autoAdaptRoisToFrame(
           h: feltH * 0.38,
         },
         fallbackStack: { x: Math.max(0, feltX - feltW * 0.04), y: feltY + feltH * 0.24, w: feltW * 0.17, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.14, y: feltY + feltH * 0.26, w: feltW * 0.19, h: feltH * 0.11 },
+        bet: { x: feltX + feltW * 0.14, y: feltY + feltH * 0.28, w: feltW * 0.21, h: feltH * 0.14 },
       },
       {
         seat: 3,
@@ -702,7 +719,7 @@ export function autoAdaptRoisToFrame(
           h: feltH * 0.38,
         },
         fallbackStack: { x: feltX + feltW * 0.40, y: Math.max(0, feltY - feltH * 0.04), w: feltW * 0.18, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.40, y: feltY + feltH * 0.14, w: feltW * 0.20, h: feltH * 0.10 },
+        bet: { x: feltX + feltW * 0.39, y: feltY + feltH * 0.08, w: feltW * 0.20, h: feltH * 0.13 },
       },
       {
         seat: 4,
@@ -713,7 +730,7 @@ export function autoAdaptRoisToFrame(
           h: feltH * 0.36,
         },
         fallbackStack: { x: Math.min(0.84, feltX + feltW * 0.84), y: feltY + feltH * 0.24, w: feltW * 0.17, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.65, y: feltY + feltH * 0.26, w: feltW * 0.19, h: feltH * 0.11 },
+        bet: { x: feltX + feltW * 0.63, y: feltY + feltH * 0.28, w: feltW * 0.20, h: feltH * 0.14 },
       },
       {
         seat: 5,
@@ -724,7 +741,7 @@ export function autoAdaptRoisToFrame(
           h: feltH * 0.38,
         },
         fallbackStack: { x: Math.min(0.84, feltX + feltW * 0.84), y: feltY + feltH * 0.64, w: feltW * 0.17, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.65, y: feltY + feltH * 0.56, w: feltW * 0.21, h: feltH * 0.11 },
+        bet: { x: feltX + feltW * 0.62, y: feltY + feltH * 0.57, w: feltW * 0.21, h: feltH * 0.15 },
       },
     ];
 
@@ -779,11 +796,11 @@ export function autoAdaptRoisToFrame(
       const mergedBox: PixelRect = { x0: ux0, y0: uy0, x1: ux1, y1: uy1, w: uw, h: uh, area: largest.area };
       // Expected left edge of Card 2 from true card aspect ratio (`cardPxW ≈ 0.70 * cardPxH`),
       // refined by dark-seam search inside `[0.27 .. 0.48]` of the cluster!
-      const geomFrac = Math.max(0.28, Math.min(0.46, (uwPx - uh * 0.70) / Math.max(0.001, uwPx)));
+      const geomFrac = Math.max(0.32, Math.min(0.48, (uwPx - uh * 0.70) / Math.max(0.001, uwPx)));
       const seamFrac = findHeroCardSeam(canvas, mergedBox);
       const splitFrac =
-        seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.12 ? seamFrac : geomFrac;
-      const c2Start = ux0 + uw * Math.min(0.48, splitFrac + 0.015);
+        seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.10 ? seamFrac : geomFrac;
+      const c2Start = ux0 + uw * Math.min(0.50, splitFrac + 0.025);
       // Use card1's vertical top `uy0` for hero_1, and check if Card 2 starts slightly lower (`cluster` right component `y0`)
       const rightCard = cluster.find((c) => c.x0 >= ux0 + uw * 0.25 && c.area >= largest.area * 0.35);
       const c2Y0 = rightCard ? Math.min(uy0 + uh * 0.14, Math.max(uy0, rightCard.y0)) : uy0;
@@ -792,7 +809,7 @@ export function autoAdaptRoisToFrame(
       setRoi('hero_1', {
         x: Math.max(0, ux0 - 0.004),
         y: Math.max(0, uy0 - 0.006),
-        w: Math.max(0.026, uw * (splitFrac - 0.008) + 0.004),
+        w: Math.max(0.028, uw * (splitFrac - 0.004) + 0.004),
         h: uh + 0.008,
       });
       setRoi('hero_2', {
@@ -868,9 +885,9 @@ export function autoAdaptRoisToFrame(
       }
     }
 
-    // Pot sits immediately above the board cards ("Pot: €0.06\nContributed: €0" ends right at avgY - 0.005)
-    const potH = Math.min(feltH * 0.135, Math.max(feltH * 0.095, avgH * 0.46));
-    const potTop = Math.max(feltY + feltH * 0.14, avgY - potH + feltH * 0.008);
+    // Pot sits immediately above the board cards ("Pot: €0.06\nContributed: €0" ends right at avgY - 0.004)
+    const potH = Math.min(feltH * 0.16, Math.max(feltH * 0.11, avgH * 0.54));
+    const potTop = Math.max(feltY + feltH * 0.14, avgY - potH);
     setRoi('pot', {
       x: feltX + feltW * 0.36,
       y: potTop,

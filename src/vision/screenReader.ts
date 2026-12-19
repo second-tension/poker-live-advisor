@@ -5,6 +5,7 @@ import {
   hasCardFace,
   readCardRoiWithDebug,
   readNumericRoi,
+  readPokerStarsActionBar,
   readSeatActionBadge,
 } from './localReader';
 
@@ -201,6 +202,12 @@ export class ScreenTableReader {
       this.cachedPot = null;
     }
 
+    // Also check PokerStars bottom action bar (`[Fold] [Check / Call €X] [Bet / Raise]`) whenever pot/bets/badges changed or Hero has cards!
+    let actionBarInfo: { hasTurn: boolean; toCall: number | null } = { hasTurn: false, toCall: null };
+    if (potRoi && (changedRois.length > 0 || changedActionBadges.length > 0 || options.forceFullScan)) {
+      actionBarInfo = await readPokerStarsActionBar(canvas, potRoi);
+    }
+
     // Read any changed flashed nameplate action badges ("Check", "Call", "Bet", "Raise", "Fold", "All In")
     const badgeUpdatedSeats = new Set<number>();
     for (const badge of changedActionBadges.slice(0, 2)) {
@@ -354,12 +361,33 @@ export class ScreenTableReader {
       });
     }
 
+    // If PokerStars' bottom action bar explicitly says `Call €X.XX`, ensure `maxCurrentBet >= heroBet + X`
+    // even if an opponent's bet chip on the felt was obscured or missed by ROI!
+    if (actionBarInfo.hasTurn && actionBarInfo.toCall !== null && actionBarInfo.toCall > 0.001) {
+      const heroBet = seats[0]?.bet ?? 0;
+      const neededTotalBet = Number((heroBet + actionBarInfo.toCall).toFixed(2));
+      const maxSeatBet = Math.max(...seats.map((s) => s.bet), 0);
+      if (maxSeatBet + 0.001 < neededTotalBet) {
+        const targetOpp =
+          seats.find((s) => !s.isHero && s.inHand && (s.lastAction === 'raise' || s.lastAction === 'bet' || s.lastAction === 'allin')) ??
+          seats.find((s) => !s.isHero && s.inHand);
+        if (targetOpp) {
+          targetOpp.bet = neededTotalBet;
+          if (!targetOpp.lastAction) {
+            targetOpp.lastAction = neededTotalBet > options.bigBlind * 1.05 ? 'raise' : 'call';
+          }
+          targetOpp.hasActedThisStreet = true;
+        }
+      }
+    }
+
     const potFallback = Number(
       Math.max(
         options.smallBlind + options.bigBlind,
-        this.cachedBets.reduce((acc, b) => acc + b, 0),
+        seats.reduce((acc, s) => acc + s.bet, 0),
       ).toFixed(2),
     );
+    void potFallback;
 
     const snapshot: TableSnapshot = {
       timestamp: Date.now(),

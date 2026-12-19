@@ -449,16 +449,20 @@ export function classifyPipShape(
 
   if (colorFamily === 'red') {
     const hasTopCleft = centerEmptyTopRows >= Math.max(1, Math.floor(checkTopRows * 0.4));
+    // Diamond (♦) tapers to a single narrow tip at top AND bottom and peaks in width around vertical middle (0.38..0.62);
+    // Heart (♥) is broad across the upper lobes (0.12..0.32) with a top center cleft and tapers to a bottom point.
+    const isNarrowTipDiamond = topTipWidth < 0.34 && lowWidth < 0.42 && midWidth > topWidth * 1.18 && maxRowY >= 0.36 && maxRowY <= 0.64;
     const heartScore =
-      (hasTopCleft ? 2 : 0) +
-      (topWidth > lowWidth * 1.35 ? 1.5 : 0) +
-      (maxRowY < 0.43 ? 1.5 : 0);
+      (hasTopCleft && !isNarrowTipDiamond ? 2.4 : 0) +
+      (topWidth > lowWidth * 1.45 ? 1.5 : 0) +
+      (maxRowY < 0.42 ? 1.5 : 0);
     const diamondScore =
-      (Math.abs(topWidth - lowWidth) < 0.18 ? 1.5 : 0) +
-      (midWidth > topWidth * 1.45 && midWidth > lowWidth * 1.45 ? 2 : 0) +
-      (maxRowY >= 0.43 && maxRowY <= 0.58 ? 1.5 : 0);
+      (isNarrowTipDiamond ? 3.5 : 0) +
+      (Math.abs(topWidth - lowWidth) < 0.20 ? 1.5 : 0) +
+      (midWidth > topWidth * 1.35 && midWidth > lowWidth * 1.35 ? 2.0 : 0) +
+      (maxRowY >= 0.40 && maxRowY <= 0.60 ? 1.5 : 0);
 
-    return heartScore >= diamondScore ? 'h' : 'd';
+    return heartScore > diamondScore ? 'h' : 'd';
   }
 
   // On 2-color PokerStars pips, differentiate Spade (sharp triangular tip, monotonic widening to lower-mid belly)
@@ -661,7 +665,7 @@ export function isolateRightmostNumericWord(
   }
   // Merge character gaps into words, and require word width >= 6px so tiny noise specks don't steal rightmost word
   const words: Array<{ x0: number; x1: number }> = [];
-  const maxGap = Math.max(4, Math.round(th * 0.25));
+  const maxGap = Math.max(10, Math.round(th * 0.65));
   for (const r of wordRanges) {
     const prev = words[words.length - 1];
     if (prev && r.x0 - prev.x1 <= maxGap) {
@@ -671,12 +675,17 @@ export function isolateRightmostNumericWord(
     }
   }
   const meaningfulWords = words.filter((w) => w.x1 - w.x0 + 1 >= Math.max(6, Math.round(th * 0.35)));
-  if (meaningfulWords.length >= 2) {
-    const last = meaningfulWords[meaningfulWords.length - 1];
+  if (meaningfulWords.length >= 1) {
+    // On PokerStars `seat_bet` (e.g. `€0.04 [chip]`), pick the WIDEST meaningful word (`€0.04` / `€0.20`) and ALWAYS
+    // crop tightly horizontally (`chosen.x0 .. chosen.x1`), even when `meaningfulWords.length === 1`!
+    // On `pot` (`Pot: €0.54`), pick the RIGHTMOST meaningful word (`€0.54`).
+    const chosen = img
+      ? [...meaningfulWords].sort((a, b) => (b.x1 - b.x0) - (a.x1 - a.x0))[0]
+      : meaningfulWords[meaningfulWords.length - 1];
     return {
-      x0: targetBand.x0 + last.x0,
+      x0: targetBand.x0 + chosen.x0,
       y0: targetBand.y0,
-      x1: targetBand.x0 + last.x1,
+      x1: targetBand.x0 + chosen.x1,
       y1: targetBand.y1,
     };
   }
@@ -708,8 +717,16 @@ export async function readSeatActionBadge(
   const fgRatio = fgCount / Math.max(1, mask.length);
   if (fgRatio < 0.005 || fgRatio > 0.65) return null;
 
-  const bands = findVerticalBands(mask, width, height);
-  const validBands = bands.filter((b) => b.y1 - b.y0 + 1 >= Math.max(8, Math.floor(height * 0.14)));
+  // Also strip 2px outer border so dark nameplate divider line never merges with "Raise to"/"Check"/"Call"
+  const trimmedMask = new Uint8Array(mask);
+  for (let x = 0; x < width; x++) {
+    trimmedMask[x] = 0;
+    if (height > 1) trimmedMask[width + x] = 0;
+    trimmedMask[(height - 1) * width + x] = 0;
+    if (height > 2) trimmedMask[(height - 2) * width + x] = 0;
+  }
+  const badgeBands = findVerticalBands(trimmedMask, width, height);
+  const validBands = badgeBands.filter((b) => b.y1 - b.y0 + 1 >= Math.max(8, Math.floor(height * 0.14)));
   const topBand = validBands[0];
   if (!topBand) return null;
 
@@ -750,6 +767,88 @@ export async function readSeatActionBadge(
   return null;
 }
 
+/**
+ * Reads PokerStars' bottom Hero action bar when visible (`[Fold] [Check / Call €X.XX] [Bet / Raise to €Y.YY]`).
+ * Returns `{ hasTurn, toCall }` so `Check` (`toCall: 0`) vs `Call €0.02` (`toCall: 0.02`) is 100% immune
+ * to missed/obscured bet chip OCR!
+ */
+export async function readPokerStarsActionBar(
+  sourceCanvas: HTMLCanvasElement,
+  potRoi: RoiBox | undefined,
+): Promise<{ hasTurn: boolean; toCall: number | null }> {
+  if (typeof document === 'undefined' || !potRoi || sourceCanvas.width === 0 || sourceCanvas.height === 0) {
+    return { hasTurn: false, toCall: null };
+  }
+  // Action buttons sit at the bottom-left/center below the table (`y ~ 0.84..0.98`, `x ~ potRoi.x - 0.30 .. potRoi.x + 0.06`)
+  const zone: RoiBox = {
+    id: 'ps_action_bar',
+    label: 'PS Action Bar',
+    category: 'pot',
+    x: Math.max(0, potRoi.x - 0.28),
+    y: 0.83,
+    w: 0.38,
+    h: 0.15,
+  };
+  const cropped = cropRoiToCanvas(sourceCanvas, zone, 2);
+  const ctx = cropped.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { hasTurn: false, toCall: null };
+  const img = ctx.getImageData(0, 0, cropped.width, cropped.height);
+  // Check if red PokerStars buttons OR active "Call €..." pre-action checkbox exists
+  // On PokerStars: `y ~ 0.80..0.98`, `x ~ potRoi.x - 0.30 .. potRoi.x + 0.14`
+  // Only scan if `brightWhite >= 25` AND avoid scanning chat/empty bar (`redBtnPixels > 60` OR `call` checkbox)
+  let redBtnPixels = 0;
+  let brightWhite = 0;
+  for (let i = 0; i < img.data.length; i += 4) {
+    const r = img.data[i];
+    const g = img.data[i + 1];
+    const b = img.data[i + 2];
+    if (r >= 130 && r > g + 45 && r > b + 45) redBtnPixels++;
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    if (sat < 40 && r >= 185) brightWhite++;
+  }
+  if (brightWhite < 25) return { hasTurn: false, toCall: null };
+
+  // Extract pure white text (`sat < 45 && lum >= 165`), keeping only lines tall enough to be button text (ignoring chat noise if any)
+  const w = img.width;
+  const h = img.height;
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const octx = out.getContext('2d');
+  if (!octx) return { hasTurn: redBtnPixels > 80, toCall: null };
+  const outImg = octx.createImageData(w, h);
+  for (let i = 0; i < w * h; i++) {
+    const p = i * 4;
+    const r = img.data[p];
+    const g = img.data[p + 1];
+    const b = img.data[p + 2];
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const v = sat < 48 && lum >= 165 ? 0 : 255;
+    outImg.data[p] = v;
+    outImg.data[p + 1] = v;
+    outImg.data[p + 2] = v;
+    outImg.data[p + 3] = 255;
+  }
+  octx.putImageData(outImg, 0, 0);
+
+  const worker = await getActionWorker();
+  const { data } = await worker.recognize(out);
+  const raw = data.text.trim();
+  const lower = raw.toLowerCase();
+  const callMatch = lower.match(/call[^0-9]*([0-9]+(?:[.,][0-9]{1,2})?)/);
+  if (callMatch) {
+    const amt = parseFloat(callMatch[1].replace(',', '.'));
+    if (Number.isFinite(amt) && amt > 0) {
+      return { hasTurn: true, toCall: amt };
+    }
+  }
+  if (lower.includes('check')) {
+    return { hasTurn: true, toCall: 0 };
+  }
+  return { hasTurn: redBtnPixels > 80, toCall: null };
+}
+
 export async function readNumericRoi(
   sourceCanvas: HTMLCanvasElement,
   roi: RoiBox,
@@ -772,9 +871,35 @@ export async function readNumericRoi(
       const sat = Math.max(r, g, b) - Math.min(r, g, b);
       if (sat < 45 && r >= 165 && g >= 165 && b >= 165) brightWhiteCount++;
     }
-    if (brightWhiteCount < Math.max(8, tot * 0.004)) return null;
+    // Require crisp white text, keeping threshold low (`tot * 0.0015`) so short `€0.20` / `€2` inside a tall `seat_bet` box never drops!
+    if (brightWhiteCount < Math.max(8, tot * 0.0015)) return null;
   }
-  const { mask, width, height, isInverted } = extractForegroundMask(img);
+  // On PokerStars, `seat_bet` and `pot` sit on dark green felt / dark semi-transparent pill next to colored chip icons.
+  // Using pure desaturated bright-pixel extraction (`sat < 55 && lum >= 145`) completely removes green felt AND colored chips!
+  const { mask, width, height, isInverted } = (() => {
+    if (roi.category === 'seat_bet' || roi.category === 'pot') {
+      const w = img.width;
+      const h = img.height;
+      const m = new Uint8Array(w * h);
+      let hits = 0;
+      for (let i = 0; i < w * h; i++) {
+        const p = i * 4;
+        const r = img.data[p];
+        const g = img.data[p + 1];
+        const b = img.data[p + 2];
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        if (sat < 55 && lum >= 145) {
+          m[i] = 1;
+          hits++;
+        }
+      }
+      if (hits >= 12) {
+        return { mask: m, width: w, height: h, isInverted: true };
+      }
+    }
+    return extractForegroundMask(img);
+  })();
 
   // Check if there is actually foreground text (prevents reading empty space / chip icon artifacts as random digits)
   let fgCount = 0;
@@ -787,12 +912,17 @@ export async function readNumericRoi(
   const bands = findVerticalBands(mask, width, height);
   // Filter out thin horizontal noise specks so Pot ALWAYS picks the band containing "Pot: €..."
   const validBands = bands.filter((b) => b.y1 - b.y0 + 1 >= Math.max(8, Math.floor(height * 0.08)));
+  // Note: for `pot`, if the top edge of `pot` ROI touches `seat_3_bet`, `validBands` can have 2 bands (`Pot:` and `Contributed:`);
+  // pick the line containing `Pot:` (which is the FIRST band inside the dark pot pill, or if 3 bands, the one closest to vertical center-top).
+  // Even simpler: for `seat_bet` we want the ONLY/WIDEST horizontal band (`validBands.sort by width desc`), NEVER a tiny speck at bottom!
   const targetBand =
     roi.category === 'pot' && validBands.length >= 1
       ? validBands[0]
       : roi.category === 'seat_stack' && validBands.length >= 1
         ? validBands[validBands.length - 1]
-        : { x0: 0, y0: 0, x1: width - 1, y1: height - 1 };
+        : roi.category === 'seat_bet' && validBands.length >= 1
+          ? [...validBands].sort((a, b) => (b.x1 - b.x0) - (a.x1 - a.x0))[0]
+          : { x0: 0, y0: 0, x1: width - 1, y1: height - 1 };
 
   const numericBand =
     roi.category === 'pot' || roi.category === 'seat_bet'
@@ -835,9 +965,15 @@ export async function readNumericRoi(
     octx.putImageData(outImg, pad, pad);
   }
 
+  // Also check `pot` / `seat_bet`: if `numericBand` had `pad = 16` on a `36px` tall text (`€0.20`) AND `scale = 4` (`36px`),
+  // Tesseract `numWorker` uses `PSM.SINGLE_LINE` with `tessedit_char_whitelist: '0123456789.,$€£kKmM'`.
+  // Wait: why did `€0.02` (s5Bet) SUCCEED (`0.02`) and `Pot: €0.54` SUCCEED (`0.54`), while `€0.20` (s3Bet) returned `null`?!
+  // Look at `€0.20`: `pad = 16` on `36px` height -> `out` is `~160x68`! What did `numWorker.recognize(out)` return for `€0.20`?
+  // Let's check by adding a retry with `PSM.SINGLE_WORD` OR `tessedit_char_whitelist` without `€`? No, check `data.text` and `data.confidence` first!
   const worker = await getNumWorker();
   let { data } = await worker.recognize(out);
-  // If rightmost word crop had low confidence or missed digits, retry once on the full targetBand (without word-splitting)
+  // Also fallback when Tesseract `SINGLE_LINE` on a tight white-on-green `€0.20` crop returns `0` or low-confidence or misses `.`!
+  // On `seat_bet` and `pot`, if `€` got glued or confused (`data.text` missing `.` or `0.xx`), retry with `PSM.SINGLE_WORD` OR check if `stripSaturatedChip` wasn't needed
   if (((data.confidence ?? 0) < 35 || !/\d/.test(data.text)) && numericBand !== targetBand) {
     const twFull = Math.max(1, targetBand.x1 - targetBand.x0 + 1);
     const thFull = Math.max(1, targetBand.y1 - targetBand.y0 + 1);
@@ -866,8 +1002,120 @@ export async function readNumericRoi(
       }
     }
   }
+  // If `pot` STILL had no digits or low confidence, try `validBands[1]` or full cropped mask!
+  if (roi.category === 'pot' && (!/\d/.test(data.text) || (data.confidence ?? 0) < 25) && validBands.length >= 2) {
+    const b1 = validBands[1];
+    const nb1 = isolateRightmostNumericWord(mask, width, b1);
+    const bw1 = Math.max(1, nb1.x1 - nb1.x0 + 1);
+    const bh1 = Math.max(1, nb1.y1 - nb1.y0 + 1);
+    const out1 = document.createElement('canvas');
+    out1.width = bw1 + pad * 2;
+    out1.height = bh1 + pad * 2;
+    const ctx1 = out1.getContext('2d');
+    if (ctx1) {
+      ctx1.fillStyle = '#ffffff';
+      ctx1.fillRect(0, 0, out1.width, out1.height);
+      const img1 = ctx1.getImageData(pad, pad, bw1, bh1);
+      for (let y = 0; y < bh1; y++) {
+        for (let x = 0; x < bw1; x++) {
+          const v = mask[(nb1.y0 + y) * width + (nb1.x0 + x)] ? 0 : 255;
+          const dst = (y * bw1 + x) * 4;
+          img1.data[dst] = v;
+          img1.data[dst + 1] = v;
+          img1.data[dst + 2] = v;
+          img1.data[dst + 3] = 255;
+        }
+      }
+      ctx1.putImageData(img1, pad, pad);
+      const r1 = await worker.recognize(out1);
+      if (/\d/.test(r1.data.text) && (r1.data.confidence ?? 0) > (data.confidence ?? 0)) {
+        data = r1.data;
+      }
+    }
+  }
+  // Fallback 3: if primary pass still has low confidence or missed digits (e.g. `€0.20` where `€` pulls LSTM confidence to 0!),
+  // skip the leftmost isolated glyph (`€`/`$`) and re-recognize the pure digits `0.20`!
+  if ((data.confidence ?? 0) < 25 || !/\d/.test(data.text) || parseNumericText(data.text) === null) {
+    const nbW = numericBand.x1 - numericBand.x0 + 1;
+    const nbH = numericBand.y1 - numericBand.y0 + 1;
+    let firstGapX = -1;
+    let seenInk = false;
+    for (let x = 0; x < nbW; x++) {
+      let colInk = false;
+      for (let y = 0; y < nbH; y++) {
+        const idx = (numericBand.y0 + y) * width + (numericBand.x0 + x);
+        if (mask[idx]) {
+          if (stripSaturatedChip) {
+            const p = idx * 4;
+            const sat = Math.max(img.data[p], img.data[p + 1], img.data[p + 2]) - Math.min(img.data[p], img.data[p + 1], img.data[p + 2]);
+            if (sat > 42) continue;
+          }
+          colInk = true;
+          break;
+        }
+      }
+      if (colInk) seenInk = true;
+      else if (seenInk) {
+        firstGapX = x;
+        break;
+      }
+    }
+    if (firstGapX > 0 && nbW - firstGapX >= Math.max(12, Math.round(nbW * 0.45))) {
+      let nextInkX = firstGapX;
+      while (nextInkX < nbW) {
+        let colInk = false;
+        for (let y = 0; y < nbH; y++) {
+          if (mask[(numericBand.y0 + y) * width + (numericBand.x0 + nextInkX)]) {
+            colInk = true;
+            break;
+          }
+        }
+        if (colInk) break;
+        nextInkX++;
+      }
+      if (nextInkX < nbW - 6) {
+        const sw = nbW - nextInkX;
+        const outStrip = document.createElement('canvas');
+        outStrip.width = sw + pad * 2;
+        outStrip.height = nbH + pad * 2;
+        const sctx = outStrip.getContext('2d');
+        if (sctx) {
+          sctx.fillStyle = '#ffffff';
+          sctx.fillRect(0, 0, outStrip.width, outStrip.height);
+          const sImg = sctx.getImageData(pad, pad, sw, nbH);
+          for (let y = 0; y < nbH; y++) {
+            for (let x = 0; x < sw; x++) {
+              const idx = (numericBand.y0 + y) * width + (numericBand.x0 + nextInkX + x);
+              let on = mask[idx] === 1;
+              if (on && stripSaturatedChip) {
+                const p = idx * 4;
+                const sat = Math.max(img.data[p], img.data[p + 1], img.data[p + 2]) - Math.min(img.data[p], img.data[p + 1], img.data[p + 2]);
+                if (sat > 42) on = false;
+              }
+              const v = on ? 0 : 255;
+              const dst = (y * sw + x) * 4;
+              sImg.data[dst] = v;
+              sImg.data[dst + 1] = v;
+              sImg.data[dst + 2] = v;
+              sImg.data[dst + 3] = 255;
+            }
+          }
+          sctx.putImageData(sImg, pad, pad);
+          const rStrip = await worker.recognize(outStrip);
+          if (/\d/.test(rStrip.data.text) && parseNumericText(rStrip.data.text) !== null && (rStrip.data.confidence ?? 0) >= (data.confidence ?? 0)) {
+            data = rStrip.data;
+          }
+        }
+      }
+    }
+  }
   void isInverted;
-  if ((data.confidence ?? 0) < 35) return null;
+  // Note: Tesseract LSTM `eng.traineddata` assigns `confidence = 0` when `€` is in the text (`"€0.2"` / `"€0.54"`!)
+  // even when digits are recognized! Allow clean decimal currency tokens (`€\d+[.,]\d{1,2}`) even if `confidence === 0`,
+  // OR require `confidence >= 18` when there's no explicit decimal format!
+  const rawTrimmedPre = data.text.trim();
+  const isCleanDecimalCurrency = /(?:€|\$|£)?\s*\d+[.,]\d{1,2}/.test(rawTrimmedPre);
+  if ((data.confidence ?? 0) < 18 && !isCleanDecimalCurrency) return null;
 
   const rawTrimmed = data.text.trim();
   if (!/\d/.test(rawTrimmed)) return null;
@@ -972,18 +1220,12 @@ export async function readCardRoiWithDebug(
     };
   }
 
-  // If a card is tilted/overlapped at the bottom (like Hero Carta 1 `6` tilted -10 deg under `A` or `K`),
-  // crop top-left index safely and detect rank + pip cleanly.
-  // IMPORTANT: On `hero_1` (the narrow left slice of overlapped Hero cards, e.g. `K♥` or `A♦`),
-  // `hero_1` width is ALREADY ~38-44% of one full card width! Taking `0.72` of that slice is ok,
-  // EXCEPT if `hero_1` got sliced slightly wide (`w > 0.055`), `0.72` can reach the neighbor card!
-  // Conversely, if `hero_1` is narrow (`w <= 0.045`), `0.72` can chop the right side of wide `K` or `Q` or `10`!
-  // So for `hero_1`, use `0.90` of `cropped.width` (since `hero_1` ROI is ALREADY clipped at the seam before Card 2!),
-  // and for `hero_2` (which IS a full-width card!), use `0.56` of `cropped.width` just like board cards!
+  // On hero_2 (right overlapped card), skip the leftmost 3px to avoid dark border shadows from hero_1 leaking in.
   const isHeroLeftSlice = roi.id === 'hero_1';
-  const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroLeftSlice ? 0.90 : 0.56)));
+  const startX = roi.id === 'hero_2' ? Math.min(4, Math.floor(cropped.width * 0.04)) : 0;
+  const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroLeftSlice ? 0.94 : 0.54)) - startX);
   const cornerH = Math.max(16, Math.floor(cropped.height * (roi.category === 'hero_card' ? 0.58 : 0.56)));
-  const cornerImg = cctx.getImageData(0, 0, cornerW, cornerH);
+  const cornerImg = cctx.getImageData(startX, 0, cornerW, cornerH);
   const { mask, width, height } = extractForegroundMask(cornerImg);
   // Flood-fill clear outer felt/card-border noise touching the edges of the corner crop
   const clearConnectedBorderMask = (m: Uint8Array, w: number, h: number) => {
@@ -1132,7 +1374,7 @@ export async function readCardRoiWithDebug(
   const hasTwoHorizontalComponents = (() => {
     const rw = finalRankBox.x1 - finalRankBox.x0 + 1;
     const rh = finalRankBox.y1 - finalRankBox.y0 + 1;
-    if (rw < 10 || rh < 8 || rw / rh < 0.70) return false;
+    if (rw < 8 || rh < 8 || rw / rh < 0.66) return false;
 
     const colHits = new Int32Array(rw);
     for (let dx = 0; dx < rw; dx++) {
@@ -1143,10 +1385,10 @@ export async function readCardRoiWithDebug(
       colHits[dx] = hits;
     }
 
-    // Find full-height column gap (`hits === 0`) between x = 18%..55% of rw
+    // Find full-height column gap (`hits === 0`) OR very thin anti-aliased saddle (`hits <= 1`) between x = 14%..55% of rw
     let gapX = -1;
-    for (let dx = Math.floor(rw * 0.16); dx <= Math.floor(rw * 0.55); dx++) {
-      if (colHits[dx] === 0) {
+    for (let dx = Math.floor(rw * 0.14); dx <= Math.floor(rw * 0.55); dx++) {
+      if (colHits[dx] <= 1) {
         gapX = dx;
         break;
       }
@@ -1191,8 +1433,8 @@ export async function readCardRoiWithDebug(
     );
   })();
 
-  const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.72 && hasTwoHorizontalComponents);
-  const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.56 && !hasTwoHorizontalComponents);
+  const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.68 && hasTwoHorizontalComponents);
+  const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.50 && rankAspectRatio <= 0.72 && !hasTwoHorizontalComponents && !rawRankText.includes('10'));
   if (fastMatch && fastMatch.score >= 0.80 && fastTenValid && fastEightValid) {
     rank = fastMatch.rank;
     rawRankText = `TPL:${fastMatch.rank}`;
@@ -1207,18 +1449,19 @@ export async function readCardRoiWithDebug(
 
     if (hasTwoHorizontalComponents && (rank === '8' || rank === '6' || rank === 'Q' || rank === null)) {
       rank = 'T';
+    } else if (rawRankText.replace(/\s+/g, '').startsWith('10') || rawRankText.replace(/\s+/g, '') === '1O') {
+      rank = 'T';
     } else if (
       rank === 'T' &&
       !hasTwoHorizontalComponents &&
-      rankAspectRatio < 0.74 &&
+      rankAspectRatio < 0.72 &&
       !rawRankText.includes('10') &&
       !rawRankText.toUpperCase().includes('T')
     ) {
-      // Only map narrow '1'/'I'/'L' -> 'J' if raw text actually looked like '1'/'I'/'L'/'T'; never turn '0'/'O' into 'J'!
       rank = /[1IL]/.test(rawRankText.toUpperCase()) ? 'J' : null;
     }
 
-    if (!rank && fastMatch && fastMatch.score >= 0.52 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.72 && hasTwoHorizontalComponents))) {
+    if (!rank && fastMatch && fastMatch.score >= 0.52 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.68 && hasTwoHorizontalComponents))) {
       rank = fastMatch.rank;
       rawRankText = `TPL~:${fastMatch.rank}`;
       confidence = Math.round(fastMatch.score * 100);
@@ -1257,7 +1500,7 @@ export async function readCardRoiWithDebug(
   suitCanvas.height = cornerH;
   const sctx = suitCanvas.getContext('2d', { willReadFrequently: true });
   if (sctx) {
-    sctx.drawImage(cropped, 0, 0, cornerW, cornerH, 0, 0, cornerW, cornerH);
+    sctx.drawImage(cropped, startX, 0, cornerW, cornerH, 0, 0, cornerW, cornerH);
   }
 
   // If pipBox wasn't cleanly found via vertical bands, scan the lower half of the corner for a pip
