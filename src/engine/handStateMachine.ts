@@ -228,7 +228,13 @@ export class HandStateMachine {
             seat.lastAction !== prevSeat.lastAction &&
             (seat.lastAction === 'check' || seat.lastAction === 'call' || seat.lastAction === 'bet' || seat.lastAction === 'raise')
           ) {
-            this.pushAction(snapshot, seat, seat.lastAction, seat.bet);
+            const inferredAmt =
+              seat.bet > 0
+                ? seat.bet
+                : seat.lastAction === 'bet' || seat.lastAction === 'raise'
+                  ? Math.max(bb, prevMaxBet * 2 || snapshot.pot * 0.5)
+                  : 0;
+            this.pushAction(snapshot, seat, seat.lastAction, inferredAmt);
           } else if (!prevSeat.hasActedThisStreet && seat.hasActedThisStreet && seat.inHand) {
             this.pushAction(snapshot, seat, 'check', 0);
           }

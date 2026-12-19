@@ -2,6 +2,7 @@ import { Card, Position6Max, RoiBox, SeatState, TableSnapshot } from '../types/p
 import {
   CardReadDebug,
   computeRegionDiff,
+  hasCardFace,
   readCardRoiWithDebug,
   readNumericRoi,
   readSeatActionBadge,
@@ -73,7 +74,10 @@ export class ScreenTableReader {
     const changedRois: RoiBox[] = [];
 
     for (const roi of rois) {
-      if (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, roi) >= threshold) {
+      // Bet pills and Pot text occupy a small fraction of their ROI box; use a sensitive 0.6% threshold so bets/raises are never missed!
+      const roiThreshold =
+        roi.category === 'seat_bet' ? 0.006 : roi.category === 'pot' ? 0.010 : threshold;
+      if (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, roi) >= roiThreshold) {
         changedRois.push(roi);
       }
     }
@@ -93,8 +97,18 @@ export class ScreenTableReader {
         w: roi.w,
         h: Math.min(0.06, roi.h * 1.15),
       };
-      if (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, badgeZone) >= 0.03) {
+      if (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, badgeZone) >= 0.012) {
         changedActionBadges.push({ seatIndex: roi.seatIndex, zone: badgeZone });
+      }
+    }
+
+    // Fast <0.5ms card presence check on all card ROIs so disappeared cards clear immediately WITHOUT invoking OCR on unchanged cards!
+    const clearedCardRois: RoiBox[] = [];
+    for (const roi of rois) {
+      if (roi.category === 'hero_card' && roi.cardIndex !== undefined && this.cachedHeroCards[roi.cardIndex] !== null) {
+        if (!hasCardFace(canvas, roi)) clearedCardRois.push(roi);
+      } else if (roi.category === 'board_card' && roi.cardIndex !== undefined && this.cachedBoardCards[roi.cardIndex] !== null) {
+        if (!hasCardFace(canvas, roi)) clearedCardRois.push(roi);
       }
     }
 
@@ -104,7 +118,13 @@ export class ScreenTableReader {
 
     this.prevImageData = currImageData;
 
-    if (changedRois.length === 0 && changedActionBadges.length === 0 && !activeSeatChanged && !options.forceFullScan) {
+    if (
+      changedRois.length === 0 &&
+      changedActionBadges.length === 0 &&
+      clearedCardRois.length === 0 &&
+      !activeSeatChanged &&
+      !options.forceFullScan
+    ) {
       return null;
     }
 
@@ -112,8 +132,15 @@ export class ScreenTableReader {
       this.cachedInHand = [...options.activeSeats];
     }
 
-    // Priority 1: Read changed cards, plus ALWAYS check Turn & River whenever Flop is present
-    // so new street cards (Turn/River) or hand clears never lag behind!
+    // Priority 1: Clear vanished cards immediately (<0.5ms), and ONLY OCR cards whose pixels changed or were not yet read!
+    for (const r of clearedCardRois) {
+      if (r.category === 'hero_card' && r.cardIndex !== undefined) {
+        this.cachedHeroCards[r.cardIndex] = null;
+      } else if (r.category === 'board_card' && r.cardIndex !== undefined) {
+        this.cachedBoardCards[r.cardIndex] = null;
+      }
+    }
+
     const cardAndPotRois = changedRois.filter(
       (r) => r.category === 'hero_card' || r.category === 'board_card' || r.category === 'pot',
     );
@@ -126,10 +153,12 @@ export class ScreenTableReader {
     for (const r of cardAndPotRois) {
       if (r.category !== 'pot') cardRoiMap.set(r.id, r);
     }
-    // Always recheck hero_1..2 and board_1..5 with fast hasCardFace() every scan (<1ms) so cleared cards never stay frozen!
+    // Also check any unread card slot that currently has a visible card face (e.g. newly dealt Turn/River or Hero cards)
     for (const r of rois) {
-      if (r.category === 'hero_card' || r.category === 'board_card') {
-        cardRoiMap.set(r.id, r);
+      if (r.category === 'hero_card' && r.cardIndex !== undefined && this.cachedHeroCards[r.cardIndex] === null) {
+        if (hasCardFace(canvas, r)) cardRoiMap.set(r.id, r);
+      } else if (r.category === 'board_card' && r.cardIndex !== undefined && this.cachedBoardCards[r.cardIndex] === null) {
+        if (hasCardFace(canvas, r)) cardRoiMap.set(r.id, r);
       }
     }
     const cardRois = Array.from(cardRoiMap.values());
@@ -172,11 +201,13 @@ export class ScreenTableReader {
       this.cachedPot = null;
     }
 
-    // Use tight, felt-relative ROIs and cap badge OCR to 1 changed seat per frame (so frame stays < 350ms!)
-    for (const badge of changedActionBadges.slice(0, 1)) {
+    // Read any changed flashed nameplate action badges ("Check", "Call", "Bet", "Raise", "Fold", "All In")
+    const badgeUpdatedSeats = new Set<number>();
+    for (const badge of changedActionBadges.slice(0, 2)) {
       const act = await readSeatActionBadge(canvas, badge.zone);
       if (act) {
         this.cachedActions[badge.seatIndex] = act;
+        badgeUpdatedSeats.add(badge.seatIndex);
         if (act === 'fold') {
           this.cachedInHand[badge.seatIndex] = false;
         }
@@ -211,10 +242,24 @@ export class ScreenTableReader {
       this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
     }
 
-    const betRois =
-      boardJustChanged || dealerChanged
+    const betRoiMap = new Map<string, RoiBox>();
+    const baseBetRois =
+      boardJustChanged || dealerChanged || changedRois.some((r) => r.category === 'pot')
         ? rois.filter((r) => r.category === 'seat_bet')
         : seatRois.filter((r) => r.category === 'seat_bet');
+    for (const r of baseBetRois) betRoiMap.set(r.id, r);
+    // Whenever a seat's stack changed or its action badge flashed Bet/Raise/Call/All-In, force-scan its seat_bet ROI too!
+    for (const r of rois) {
+      if (
+        r.category === 'seat_bet' &&
+        r.seatIndex !== undefined &&
+        (badgeUpdatedSeats.has(r.seatIndex) ||
+          seatRois.some((sr) => sr.category === 'seat_stack' && sr.seatIndex === r.seatIndex))
+      ) {
+        betRoiMap.set(r.id, r);
+      }
+    }
+    const betRois = Array.from(betRoiMap.values());
     const stackRois = seatRois.filter((r) => r.category === 'seat_stack');
 
     for (const roi of betRois) {
@@ -241,6 +286,29 @@ export class ScreenTableReader {
       }
     }
 
+    // Deduplicate hero cards AND ensure hero + board never contain identical cards (can happen from noisy OCR)
+    const seen = new Set<string>();
+    const altSuit: Record<Card['suit'], Card['suit']> = { s: 'c', c: 's', h: 'd', d: 'h' };
+    for (let i = 0; i < 2; i++) {
+      const c = this.cachedHeroCards[i];
+      if (!c) continue;
+      let k = `${c.rank}${c.suit}`;
+      if (seen.has(k)) {
+        const fixed: Card = { rank: c.rank, suit: altSuit[c.suit] };
+        this.cachedHeroCards[i] = fixed;
+        k = `${fixed.rank}${fixed.suit}`;
+      }
+      seen.add(k);
+    }
+    for (let i = 0; i < 5; i++) {
+      const c = this.cachedBoardCards[i];
+      if (!c) continue;
+      const k = `${c.rank}${c.suit}`;
+      if (seen.has(k)) {
+        this.cachedBoardCards[i] = { rank: c.rank, suit: altSuit[c.suit] };
+      }
+      seen.add(`${this.cachedBoardCards[i]!.rank}${this.cachedBoardCards[i]!.suit}`);
+    }
     const heroCards = this.cachedHeroCards.filter((c): c is Card => c !== null);
     const boardCards = this.cachedBoardCards.filter((c): c is Card => c !== null);
 
@@ -264,10 +332,13 @@ export class ScreenTableReader {
         act === 'allin' && (this.cachedBets[i] ?? 0) <= 0
           ? stackVal
           : (this.cachedBets[i] ?? 0);
+      // If an opponent bet on this street OR has red card backs / active non-fold badge, count them in hand!
+      // NEVER drop an active seat just because `cardBackZones` missed red card backs when Seat 1..5 is sitting slightly higher/lower:
+      // Check BOTH red card backs AND nameplate non-empty stack/bright name (`detectActiveSeats`) AND any visible bet!
       const isSeatInHand =
         i === 0
           ? heroCards.length > 0 || stackVal > 0
-          : act !== 'fold' && this.cachedInHand[i] && (stackVal > 0 || betVal > 0);
+          : act !== 'fold' && (this.cachedInHand[i] || betVal > 0 || act === 'check' || act === 'call' || act === 'raise' || act === 'bet' || act === 'allin');
       seats.push({
         seatIndex: i,
         name: i === 0 ? 'Hero' : `Seat ${i + 1}`,

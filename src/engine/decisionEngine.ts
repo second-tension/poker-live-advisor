@@ -126,7 +126,22 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
   const activeOpponents = snapshot.seats.filter((s) => !s.isHero && s.inHand);
   const maxCurrentBet = Math.max(...snapshot.seats.map((s) => s.bet), 0);
   const heroBet = hero?.bet ?? 0;
-  const toCall = Math.max(0, maxCurrentBet - heroBet);
+  // If an opponent flashed BET / RAISE / ALLIN on the current street, even before their exact bet chip amount is OCR'd,
+  // treat `toCall` as at least 1 BB (or pot * 0.5 fallback if `maxCurrentBet === 0`) so Hero is NEVER wrongly told "CHECK (Free)" when facing a bet/raise!
+  const activeBettingOpp = activeOpponents.find(
+    (o) =>
+      o.lastAction === 'bet' ||
+      o.lastAction === 'raise' ||
+      o.lastAction === 'allin',
+  );
+  const inferredOpponentBet =
+    maxCurrentBet <= heroBet && activeBettingOpp
+      ? activeBettingOpp.lastAction === 'allin'
+        ? Math.max(bb, activeBettingOpp.stack || snapshot.pot)
+        : Math.max(bb, Number((snapshot.pot * 0.5).toFixed(2)))
+      : 0;
+  const effectiveMaxBet = Math.max(maxCurrentBet, inferredOpponentBet);
+  const toCall = Math.max(0, effectiveMaxBet - heroBet);
   const potTotal = Math.max(bb * 1.5, snapshot.pot);
   const effectiveStack = Math.min(
     hero?.stack ?? 100 * bb,
@@ -358,6 +373,20 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         if (heroHasInitiative) {
           reasoning.push(`Mantieni l'iniziativa (C-Bet) approfittando della fold equity su questo texture.`);
         }
+      } else if (
+        handDesc.category === 1 &&
+        street === 'river' &&
+        activeOpponents.length <= 2 &&
+        equityPct >= 42 &&
+        streetActionCount > 0
+      ) {
+        // Opponent checked to Hero on the River with a bluff-catcher / medium pair -> thin value bet when checked to!
+        const rawBet = Math.min(heroStack, roundSize(potTotal * 0.33));
+        action = 'BET';
+        sizingAmount = Math.max(bb, rawBet);
+        sizingLabel = `33% Pot (${(sizingAmount / bb).toFixed(1)} BB) Thin Value`;
+        confidence = 'Media';
+        reasoning.push(`Dopo il check avversario sul river, ${handDesc.description} ha equity sufficiente (${equityPct}%) per una thin value bet piccola.`);
       } else if (hasStrongDraw && street !== 'river') {
         if (heroHasInitiative || (inPosition && streetActionCount === 0)) {
           const betRatio = 0.5;
