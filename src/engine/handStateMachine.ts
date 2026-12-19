@@ -1,0 +1,288 @@
+import {
+  ActionType,
+  HandRecord,
+  OperationalAdvice,
+  OpponentStats,
+  PlayerActionEvent,
+  SeatState,
+  Street,
+  TableSnapshot,
+} from '../types/poker';
+import { cardKey } from './cards';
+import { generateOperationalAdvice } from './decisionEngine';
+
+function deriveProfileTag(stats: OpponentStats): OpponentStats['profileTag'] {
+  if (stats.handsObserved < 3) return 'Unknown';
+  const vpip = (stats.vpipCount / stats.handsObserved) * 100;
+  const pfr = (stats.pfrCount / stats.handsObserved) * 100;
+  const af = stats.passiveActions > 0 ? stats.aggressiveActions / stats.passiveActions : stats.aggressiveActions;
+
+  if (vpip < 16) return 'Nit';
+  if (vpip <= 26 && pfr >= 14) return 'TAG';
+  if (vpip > 26 && vpip <= 40 && pfr >= 20) return 'LAG';
+  if (vpip > 35 && af < 1.0) return 'Calling Station';
+  if (vpip > 42 && af >= 1.5) return 'Maniac';
+  return pfr >= 14 ? 'TAG' : 'Calling Station';
+}
+
+export class HandStateMachine {
+  private prevSnapshot: TableSnapshot | null = null;
+  private currentHandNumber = 0;
+  private currentStreet: Street = 'preflop';
+  private currentActions: PlayerActionEvent[] = [];
+  private currentHandStartedAt = Date.now();
+  private opponentStats = new Map<number, OpponentStats>();
+  private completedHands: HandRecord[] = [];
+  private handVpipRecorded = new Set<number>();
+  private handPfrRecorded = new Set<number>();
+  private latestAdvice: OperationalAdvice | null = null;
+
+  public resetSession(): void {
+    this.prevSnapshot = null;
+    this.currentHandNumber = 0;
+    this.currentStreet = 'preflop';
+    this.currentActions = [];
+    this.opponentStats.clear();
+    this.completedHands = [];
+    this.handVpipRecorded.clear();
+    this.handPfrRecorded.clear();
+    this.latestAdvice = null;
+  }
+
+  public getState(): {
+    handNumber: number;
+    street: Street;
+    actions: PlayerActionEvent[];
+    opponentStats: OpponentStats[];
+    completedHands: HandRecord[];
+    advice: OperationalAdvice | null;
+    snapshot: TableSnapshot | null;
+  } {
+    return {
+      handNumber: this.currentHandNumber,
+      street: this.currentStreet,
+      actions: [...this.currentActions],
+      opponentStats: Array.from(this.opponentStats.values()),
+      completedHands: [...this.completedHands],
+      advice: this.latestAdvice,
+      snapshot: this.prevSnapshot,
+    };
+  }
+
+  private ensureStats(seat: SeatState): OpponentStats {
+    let existing = this.opponentStats.get(seat.seatIndex);
+    if (!existing) {
+      existing = {
+        seatIndex: seat.seatIndex,
+        name: seat.name,
+        handsObserved: 0,
+        vpipCount: 0,
+        pfrCount: 0,
+        threeBetCount: 0,
+        cbetOpportunities: 0,
+        cbetCount: 0,
+        aggressiveActions: 0,
+        passiveActions: 0,
+        profileTag: 'Unknown',
+      };
+      this.opponentStats.set(seat.seatIndex, existing);
+    }
+    return existing;
+  }
+
+  private detectStreet(boardLen: number): Street {
+    if (boardLen >= 5) return 'river';
+    if (boardLen === 4) return 'turn';
+    if (boardLen === 3) return 'flop';
+    return 'preflop';
+  }
+
+  private isNewHand(prev: TableSnapshot | null, next: TableSnapshot): boolean {
+    if (!prev) return true;
+    if (next.handNumber !== prev.handNumber && next.handNumber > 0) return true;
+    if (next.dealerSeat !== prev.dealerSeat) return true;
+    if (prev.boardCards.length >= 3 && next.boardCards.length === 0) return true;
+
+    const prevHeroKey = prev.heroCards.map(cardKey).sort().join(',');
+    const nextHeroKey = next.heroCards.map(cardKey).sort().join(',');
+    if (prevHeroKey && nextHeroKey && prevHeroKey !== nextHeroKey) return true;
+
+    return false;
+  }
+
+  public processSnapshot(snapshot: TableSnapshot): {
+    advice: OperationalAdvice;
+    actions: PlayerActionEvent[];
+    street: Street;
+    handNumber: number;
+    opponentStats: OpponentStats[];
+    completedHands: HandRecord[];
+  } {
+    const newHand = this.isNewHand(this.prevSnapshot, snapshot);
+    const nextStreet = this.detectStreet(snapshot.boardCards.length);
+
+    if (newHand) {
+      // Archive previous hand if it had actions or cards
+      if (this.prevSnapshot && (this.currentActions.length > 0 || this.prevSnapshot.heroCards.length === 2)) {
+        this.completedHands.unshift({
+          handNumber: this.currentHandNumber || this.completedHands.length + 1,
+          startedAt: this.currentHandStartedAt,
+          streetReached: this.currentStreet,
+          heroCards: this.prevSnapshot.heroCards,
+          boardCards: this.prevSnapshot.boardCards,
+          potFinal: this.prevSnapshot.pot,
+          actions: [...this.currentActions],
+          finalAdvice: this.latestAdvice ?? undefined,
+        });
+        if (this.completedHands.length > 30) {
+          this.completedHands.length = 30;
+        }
+      }
+
+      this.currentHandNumber = snapshot.handNumber > 0 ? snapshot.handNumber : this.currentHandNumber + 1;
+      this.currentStreet = nextStreet;
+      this.currentActions = [];
+      this.currentHandStartedAt = snapshot.timestamp;
+      this.handVpipRecorded.clear();
+      this.handPfrRecorded.clear();
+
+      for (const seat of snapshot.seats) {
+        const st = this.ensureStats(seat);
+        st.handsObserved += 1;
+        st.profileTag = deriveProfileTag(st);
+      }
+
+      // Record initial blind posts or pre-existing bets on snapshot 1 of a hand
+      for (const seat of snapshot.seats) {
+        if (seat.bet > 0) {
+          const isPost = seat.position === 'SB' || seat.position === 'BB';
+          const act: ActionType = isPost && seat.bet <= snapshot.bigBlind * 1.05 ? 'post' : 'bet';
+          this.pushAction(snapshot, seat, act, seat.bet);
+        }
+      }
+    } else if (this.prevSnapshot) {
+      const streetChanged = nextStreet !== this.currentStreet;
+      const bb = Math.max(0.01, snapshot.bigBlind);
+      const prevMaxBet = Math.max(...this.prevSnapshot.seats.map((s) => s.bet), 0);
+
+      if (streetChanged) {
+        // First close out any final calls/folds from the previous street before advancing street
+        for (const seat of snapshot.seats) {
+          const prevSeat = this.prevSnapshot.seats.find((s) => s.seatIndex === seat.seatIndex);
+          if (!prevSeat) continue;
+
+          if (prevSeat.inHand && !seat.inHand) {
+            this.pushAction(snapshot, seat, 'fold', 0);
+            continue;
+          }
+
+          const totalCommitted = Math.max(0, prevSeat.stack - seat.stack);
+          const prevStreetExtra = totalCommitted - seat.bet;
+          if (prevStreetExtra > 0.001) {
+            const act: ActionType = seat.stack <= 0.001 && seat.bet === 0 ? 'allin' : 'call';
+            this.pushAction(snapshot, seat, act, prevSeat.bet + prevStreetExtra);
+          }
+        }
+
+        this.currentStreet = nextStreet;
+
+        // Now record any immediate bets placed on the new street
+        for (const seat of snapshot.seats) {
+          if (seat.bet > 0.001) {
+            const act: ActionType = seat.stack <= 0.001 ? 'allin' : 'bet';
+            this.pushAction(snapshot, seat, act, seat.bet);
+          }
+        }
+      } else {
+        for (const seat of snapshot.seats) {
+          const prevSeat = this.prevSnapshot.seats.find((s) => s.seatIndex === seat.seatIndex);
+          if (!prevSeat) continue;
+
+          if (prevSeat.inHand && !seat.inHand) {
+            this.pushAction(snapshot, seat, 'fold', 0);
+            continue;
+          }
+
+          const betDelta = seat.bet - prevSeat.bet;
+          if (betDelta > 0.001) {
+            let action: ActionType = 'call';
+            if (seat.stack <= 0.001) {
+              action = 'allin';
+            } else if (seat.bet > prevMaxBet + 0.001) {
+              const anyPriorRaiseThisStreet = this.currentActions.some(
+                (a) =>
+                  a.street === nextStreet &&
+                  (a.action === 'bet' || a.action === 'raise' || a.action === 'allin'),
+              );
+              action = anyPriorRaiseThisStreet ? 'raise' : nextStreet === 'preflop' ? 'raise' : 'bet';
+            } else if (Math.abs(seat.bet - prevMaxBet) <= bb * 0.05) {
+              action = 'call';
+            }
+            this.pushAction(snapshot, seat, action, seat.bet);
+          } else if (!prevSeat.hasActedThisStreet && seat.hasActedThisStreet && seat.inHand) {
+            this.pushAction(snapshot, seat, 'check', 0);
+          }
+        }
+      }
+    }
+
+    this.prevSnapshot = snapshot;
+    this.latestAdvice = generateOperationalAdvice({
+      snapshot,
+      street: this.currentStreet,
+      actions: this.currentActions,
+      opponentStats: this.opponentStats,
+    });
+
+    return {
+      advice: this.latestAdvice,
+      actions: [...this.currentActions],
+      street: this.currentStreet,
+      handNumber: this.currentHandNumber,
+      opponentStats: Array.from(this.opponentStats.values()),
+      completedHands: [...this.completedHands],
+    };
+  }
+
+  private pushAction(
+    snapshot: TableSnapshot,
+    seat: SeatState,
+    action: ActionType,
+    amount: number,
+  ): void {
+    const bb = Math.max(0.01, snapshot.bigBlind);
+    const event: PlayerActionEvent = {
+      id: `${this.currentHandNumber}-${this.currentActions.length}-${seat.seatIndex}-${Date.now()}`,
+      timestamp: snapshot.timestamp,
+      street: this.currentStreet,
+      seatIndex: seat.seatIndex,
+      playerName: seat.name,
+      position: seat.position,
+      action,
+      amount: Math.round(amount * 100) / 100,
+      amountBB: Math.round((amount / bb) * 10) / 10,
+      potAfter: snapshot.pot,
+    };
+    this.currentActions.push(event);
+
+    const st = this.ensureStats(seat);
+    if (action !== 'post' && action !== 'fold') {
+      if (this.currentStreet === 'preflop') {
+        if (!this.handVpipRecorded.has(seat.seatIndex) && (action === 'call' || action === 'bet' || action === 'raise' || action === 'allin')) {
+          st.vpipCount += 1;
+          this.handVpipRecorded.add(seat.seatIndex);
+        }
+        if (!this.handPfrRecorded.has(seat.seatIndex) && (action === 'bet' || action === 'raise' || action === 'allin')) {
+          st.pfrCount += 1;
+          this.handPfrRecorded.add(seat.seatIndex);
+        }
+      }
+      if (action === 'bet' || action === 'raise' || action === 'allin') {
+        st.aggressiveActions += 1;
+      } else if (action === 'call') {
+        st.passiveActions += 1;
+      }
+      st.profileTag = deriveProfileTag(st);
+    }
+  }
+}

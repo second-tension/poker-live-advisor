@@ -1,0 +1,74 @@
+import { describe, expect, it } from 'vitest';
+import { cardToInt, parseCardString } from '../engine/cards';
+import { analyzeBoardTexture, analyzeDraws, describeHand, evaluateCardsFast } from '../engine/handEvaluator';
+import { estimateEquityMonteCarlo } from '../engine/equity';
+import { buildOpponentRangeCombos } from '../engine/ranges';
+import { HandStateMachine } from '../engine/handStateMachine';
+import { generateSimulatedHandScript } from '../simulator/tableSimulator';
+
+describe('Poker Hand Evaluator & Equity Engine', () => {
+  it('ranks hand categories accurately (Straight Flush > Quads > Full House > Flush > Straight > Trips > Two Pair > Pair > High Card)', () => {
+    const sf = ['As', 'Ks', 'Qs', 'Js', 'Ts', '2d', '3c'].map((s) => cardToInt(parseCardString(s)!));
+    const quads = ['Ah', 'Ad', 'Ac', 'As', 'Kh', '2d', '3c'].map((s) => cardToInt(parseCardString(s)!));
+    const fh = ['Kh', 'Kd', 'Kc', 'Qs', 'Qh', '2d', '3c'].map((s) => cardToInt(parseCardString(s)!));
+    const flush = ['Ah', '9h', '7h', '4h', '2h', 'Kd', 'Qc'].map((s) => cardToInt(parseCardString(s)!));
+    const wheel = ['Ah', '2d', '3c', '4s', '5h', 'Kd', '9c'].map((s) => cardToInt(parseCardString(s)!));
+    const pair = ['Ah', 'Ad', 'Kc', '9s', '5h', '3d', '2c'].map((s) => cardToInt(parseCardString(s)!));
+
+    expect(evaluateCardsFast(sf)).toBeGreaterThan(evaluateCardsFast(quads));
+    expect(evaluateCardsFast(quads)).toBeGreaterThan(evaluateCardsFast(fh));
+    expect(evaluateCardsFast(fh)).toBeGreaterThan(evaluateCardsFast(flush));
+    expect(evaluateCardsFast(flush)).toBeGreaterThan(evaluateCardsFast(wheel));
+    expect(evaluateCardsFast(wheel)).toBeGreaterThan(evaluateCardsFast(pair));
+  });
+
+  it('detects board texture and flush/straight draws accurately', () => {
+    const hero = [parseCardString('Ah')!, parseCardString('Kh')!];
+    const board = [parseCardString('Qh')!, parseCardString('Jh')!, parseCardString('2c')!];
+    const texture = analyzeBoardTexture(board);
+    const draws = analyzeDraws(hero, board);
+    const desc = describeHand(hero, board);
+
+    expect(texture).not.toBeNull();
+    expect(texture!.twoTone).toBe(true);
+    expect(texture!.flushDrawPossible).toBe(true);
+    expect(draws).not.toBeNull();
+    expect(draws!.flushDraw).toBe(true);
+    expect(draws!.outs).toBeGreaterThanOrEqual(9);
+    expect(desc.category).toBe(0);
+  });
+
+  it('computes reasonable Monte Carlo equity for AA vs 20% range', () => {
+    const hero = [parseCardString('As')!, parseCardString('Ah')!];
+    const range = buildOpponentRangeCombos(20, true, hero);
+    const eq = estimateEquityMonteCarlo(hero, [], range, 1, 800, 42);
+    expect(eq).toBeGreaterThan(75);
+    expect(eq).toBeLessThan(92);
+  });
+});
+
+describe('HandStateMachine & Contextual Tracking', () => {
+  it('tracks multi-street actions, pot types, and opponent stats from simulator snapshots', () => {
+    const machine = new HandStateMachine();
+    const script = generateSimulatedHandScript(1, 0);
+
+    let lastRes = machine.processSnapshot(script.steps[0]);
+    expect(lastRes.street).toBe('preflop');
+    expect(lastRes.advice.action).toBeDefined();
+
+    for (let i = 1; i < script.steps.length; i++) {
+      lastRes = machine.processSnapshot(script.steps[i]);
+    }
+
+    expect(lastRes.street).toBe('river');
+    expect(lastRes.actions.length).toBeGreaterThanOrEqual(5);
+    expect(lastRes.advice.potType).toBe('Single Raised');
+    expect(lastRes.opponentStats.length).toBe(6);
+
+    // Next hand archives completed hand #1
+    const script2 = generateSimulatedHandScript(2, 1);
+    const nextRes = machine.processSnapshot(script2.steps[0]);
+    expect(nextRes.handNumber).toBe(2);
+    expect(nextRes.completedHands.length).toBe(1);
+  });
+});

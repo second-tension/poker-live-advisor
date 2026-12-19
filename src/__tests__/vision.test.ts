@@ -1,0 +1,124 @@
+import { describe, expect, it } from 'vitest';
+import {
+  classifyPipShape,
+  computeOtsuThreshold,
+  normalizeRankText,
+  parseNumericText,
+} from '../vision/localReader';
+import { autoAdaptRoisToFrame, detectTableBounds } from '../vision/autoLayoutDetector';
+import { DEFAULT_6MAX_ROIS } from '../vision/roiPresets';
+
+function makeMockCanvas(width: number, height: number, drawFn: (ctx: CanvasRenderingContext2D) => void) {
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  const fakeCtx = {
+    drawImage: () => {},
+    getImageData: () => ({ data: pixels, width, height }),
+  } as unknown as CanvasRenderingContext2D;
+  drawFn(fakeCtx);
+  return {
+    width,
+    height,
+    getContext: () => fakeCtx,
+  } as unknown as HTMLCanvasElement;
+}
+
+describe('Local Vision Reader Helpers', () => {
+  it('normalizes OCR rank variants including 10, face cards, and common confusions', () => {
+    expect(normalizeRankText('A')).toBe('A');
+    expect(normalizeRankText('10')).toBe('T');
+    expect(normalizeRankText('1O')).toBe('T');
+    expect(normalizeRankText('T')).toBe('T');
+    expect(normalizeRankText('K')).toBe('K');
+    expect(normalizeRankText('Q')).toBe('Q');
+    expect(normalizeRankText('J')).toBe('J');
+    expect(normalizeRankText('I')).toBe('J');
+    expect(normalizeRankText('L')).toBe('J');
+    expect(normalizeRankText('9')).toBe('9');
+    expect(normalizeRankText('8')).toBe('8');
+    expect(normalizeRankText('7')).toBe('7');
+    expect(normalizeRankText('2')).toBe('2');
+  });
+
+  it('parses currency and shorthand stack/pot numbers accurately', () => {
+    expect(parseNumericText('$1,250.50')).toBe(1250.5);
+    expect(parseNumericText('1.250,50 €')).toBe(1250.5);
+    expect(parseNumericText('24.5 BB')).toBe(24.5);
+    expect(parseNumericText('1.5k')).toBe(1500);
+    expect(parseNumericText('€42')).toBe(42);
+  });
+
+  it('computes Otsu threshold between bimodal foreground and background luminance', () => {
+    const lums = new Uint8Array(100);
+    for (let i = 0; i < 75; i++) lums[i] = 240;
+    for (let i = 75; i < 100; i++) lums[i] = 25;
+    const t = computeOtsuThreshold(lums);
+    expect(t).toBeGreaterThanOrEqual(25);
+    expect(t).toBeLessThanOrEqual(240);
+  });
+
+  it('classifies 2-color red pip shapes (Heart vs Diamond) and black pip shapes (Spade vs Club)', () => {
+    const W = 20;
+    const H = 20;
+
+    // Diamond: widest in the exact middle, narrow top and bottom
+    const diamond = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      const distFromMid = Math.abs(y - 9.5);
+      const halfW = Math.max(1, Math.round(9 - distFromMid));
+      for (let x = 10 - halfW; x <= 10 + halfW; x++) {
+        if (x >= 0 && x < W) diamond[y * W + x] = 1;
+      }
+    }
+    expect(classifyPipShape(diamond, W, { x0: 0, y0: 0, x1: 19, y1: 19 }, 'red')).toBe('d');
+
+    // Heart: wide lobes at top with center cleft, tapering sharply to bottom tip
+    const heart = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      if (y < 4) {
+        // Two lobes with empty center
+        for (let x = 3; x <= 7; x++) heart[y * W + x] = 1;
+        for (let x = 12; x <= 16; x++) heart[y * W + x] = 1;
+      } else {
+        const halfW = Math.max(1, Math.round(9 - (y - 4) * 0.55));
+        for (let x = 10 - halfW; x <= 10 + halfW; x++) {
+          if (x >= 0 && x < W) heart[y * W + x] = 1;
+        }
+      }
+    }
+    expect(classifyPipShape(heart, W, { x0: 0, y0: 0, x1: 19, y1: 19 }, 'red')).toBe('h');
+
+    // Spade: narrow top tip, widest around y=12
+    const spade = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      const halfW = y < 12 ? Math.max(1, Math.round((y / 12) * 8)) : Math.max(1, Math.round(8 - (y - 12) * 1.1));
+      for (let x = 10 - halfW; x <= 10 + halfW; x++) {
+        if (x >= 0 && x < W) spade[y * W + x] = 1;
+      }
+    }
+    expect(classifyPipShape(spade, W, { x0: 0, y0: 0, x1: 19, y1: 19 }, 'black')).toBe('s');
+
+    // Club: rounded top lobe + pinched waist + wide lower lobes
+    const club = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      let halfW = 2;
+      if (y <= 5) halfW = 4; // blunt rounded top lobe
+      else if (y <= 8) halfW = 3; // upper waist pinch
+      else if (y <= 15) halfW = 9; // wide lower side lobes
+      else halfW = 2; // stem
+      for (let x = 10 - halfW; x <= 10 + halfW; x++) {
+        if (x >= 0 && x < W) club[y * W + x] = 1;
+      }
+    }
+    expect(classifyPipShape(club, W, { x0: 0, y0: 0, x1: 19, y1: 19 }, 'black')).toBe('c');
+  });
+
+  it('auto-adapts ROIs gracefully even on uniform or synthetic canvas without throwing', () => {
+    const mockCanvas = makeMockCanvas(320, 180, () => {});
+    const bounds = detectTableBounds(mockCanvas);
+    expect(bounds.w).toBeGreaterThan(0);
+    expect(bounds.h).toBeGreaterThan(0);
+
+    const adapted = autoAdaptRoisToFrame(mockCanvas, DEFAULT_6MAX_ROIS);
+    expect(adapted.rois.length).toBe(DEFAULT_6MAX_ROIS.length);
+  });
+});

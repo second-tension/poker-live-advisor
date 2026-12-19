@@ -1,0 +1,1021 @@
+import { createWorker, PSM, Worker } from 'tesseract.js';
+import { Card, Rank, RoiBox, Suit } from '../types/poker';
+import { matchRankFast } from './fastTemplateMatcher';
+
+let rankWorkerPromise: Promise<Worker> | null = null;
+let numWorkerPromise: Promise<Worker> | null = null;
+
+export function warmupOcrWorkers(): void {
+  void getRankWorker();
+  void getNumWorker();
+}
+
+async function getRankWorker(): Promise<Worker> {
+  if (!rankWorkerPromise) {
+    rankWorkerPromise = (async () => {
+      const worker = await createWorker('eng');
+      await worker.setParameters({
+        tessedit_char_whitelist: '0123456789AKQJT',
+        tessedit_pageseg_mode: PSM.SINGLE_WORD,
+      });
+      return worker;
+    })();
+  }
+  return rankWorkerPromise;
+}
+
+async function getNumWorker(): Promise<Worker> {
+  if (!numWorkerPromise) {
+    numWorkerPromise = (async () => {
+      const worker = await createWorker('eng');
+      await worker.setParameters({
+        tessedit_char_whitelist: '0123456789.,$€£kKmM',
+        tessedit_pageseg_mode: PSM.SINGLE_LINE,
+      });
+      return worker;
+    })();
+  }
+  return numWorkerPromise;
+}
+
+export async function terminateOcrWorker(): Promise<void> {
+  if (rankWorkerPromise) {
+    const w = await rankWorkerPromise;
+    await w.terminate();
+    rankWorkerPromise = null;
+  }
+  if (numWorkerPromise) {
+    const w = await numWorkerPromise;
+    await w.terminate();
+    numWorkerPromise = null;
+  }
+}
+
+export interface CardReadDebug {
+  roiId: string;
+  label: string;
+  hasCard: boolean;
+  rawRankText: string;
+  confidence: number;
+  detectedCard: Card | null;
+  previewDataUrl?: string;
+}
+
+/**
+ * Computes fast pixel-change ratio (0..1) inside a Region of Interest between two ImageData buffers.
+ */
+export function computeRegionDiff(
+  prev: ImageData | null,
+  curr: ImageData,
+  roi: RoiBox,
+): number {
+  if (!prev || prev.width !== curr.width || prev.height !== curr.height) return 1;
+  const x0 = Math.max(0, Math.floor(roi.x * curr.width));
+  const y0 = Math.max(0, Math.floor(roi.y * curr.height));
+  const x1 = Math.min(curr.width, Math.ceil((roi.x + roi.w) * curr.width));
+  const y1 = Math.min(curr.height, Math.ceil((roi.y + roi.h) * curr.height));
+
+  let changed = 0;
+  let samples = 0;
+  const step = 2;
+
+  for (let y = y0; y < y1; y += step) {
+    for (let x = x0; x < x1; x += step) {
+      const idx = (y * curr.width + x) * 4;
+      const dr = Math.abs(curr.data[idx] - prev.data[idx]);
+      const dg = Math.abs(curr.data[idx + 1] - prev.data[idx + 1]);
+      const db = Math.abs(curr.data[idx + 2] - prev.data[idx + 2]);
+      if (dr + dg + db > 36) changed++;
+      samples++;
+    }
+  }
+
+  return samples > 0 ? changed / samples : 0;
+}
+
+function cropRoiToCanvas(sourceCanvas: HTMLCanvasElement, roi: RoiBox, scale = 3): HTMLCanvasElement {
+  const sx = Math.max(0, Math.floor(roi.x * sourceCanvas.width));
+  const sy = Math.max(0, Math.floor(roi.y * sourceCanvas.height));
+  const sw = Math.max(8, Math.floor(roi.w * sourceCanvas.width));
+  const sh = Math.max(8, Math.floor(roi.h * sourceCanvas.height));
+
+  const out = document.createElement('canvas');
+  out.width = Math.max(16, Math.round(sw * scale));
+  out.height = Math.max(16, Math.round(sh * scale));
+  const ctx = out.getContext('2d', { willReadFrequently: true });
+  if (ctx) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, out.width, out.height);
+  }
+  return out;
+}
+
+/**
+ * Computes Otsu threshold (0..255) for grayscale luminance array.
+ */
+export function computeOtsuThreshold(lums: Uint8Array): number {
+  const hist = new Int32Array(256);
+  for (let i = 0; i < lums.length; i++) {
+    hist[lums[i]]++;
+  }
+
+  const total = lums.length;
+  let sum = 0;
+  for (let t = 0; t < 256; t++) sum += t * hist[t];
+
+  let sumB = 0;
+  let wB = 0;
+  let maxVar = 0;
+  let threshold = 128;
+
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sum - sumB) / wF;
+    const between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > maxVar) {
+      maxVar = between;
+      threshold = t;
+    }
+  }
+  return threshold;
+}
+
+/**
+ * Checks if a card ROI actually contains a visible playing card (supports white cards AND colored-face cards).
+ */
+export function hasCardFace(canvas: HTMLCanvasElement, roi: RoiBox): boolean {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return false;
+  const sx = Math.max(0, Math.floor(roi.x * canvas.width));
+  const sy = Math.max(0, Math.floor(roi.y * canvas.height));
+  const sw = Math.max(4, Math.floor(roi.w * canvas.width));
+  const sh = Math.max(4, Math.floor(roi.h * canvas.height));
+  const img = ctx.getImageData(sx, sy, sw, sh);
+
+  let brightPixels = 0;
+  let saturatedOrDarkContrast = 0;
+  let sumLum = 0;
+  let sumLumSq = 0;
+  let total = 0;
+
+  for (let i = 0; i < img.data.length; i += 4) {
+    const r = img.data[i];
+    const g = img.data[i + 1];
+    const b = img.data[i + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    sumLum += lum;
+    sumLumSq += lum * lum;
+    if (lum > 175) brightPixels++;
+    if (lum < 85 || Math.max(r, g, b) - Math.min(r, g, b) > 55) {
+      saturatedOrDarkContrast++;
+    }
+    total++;
+  }
+
+  if (total === 0) return false;
+  const mean = sumLum / total;
+  const variance = Math.max(0, sumLumSq / total - mean * mean);
+  const stdDev = Math.sqrt(variance);
+
+  // Classic white/light card face
+  if (brightPixels / total > 0.22 && stdDev > 18) return true;
+  // Colored-face card (e.g. solid red/blue/green/dark card with crisp white text)
+  if (brightPixels / total > 0.06 && saturatedOrDarkContrast / total > 0.35 && stdDev > 34) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Binarizes a canvas region into a clean binary foreground mask (1 = glyph/pip, 0 = background)
+ * automatically handling both dark-on-light and light-on-dark/colored card themes.
+ */
+function extractForegroundMask(img: ImageData): {
+  mask: Uint8Array;
+  width: number;
+  height: number;
+  isInverted: boolean;
+} {
+  const { width, height, data } = img;
+  const total = width * height;
+  const lums = new Uint8Array(total);
+
+  for (let i = 0; i < total; i++) {
+    const p = i * 4;
+    lums[i] = Math.round(0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2]);
+  }
+
+  // Estimate background luminance from outer border pixels (top/left/right edges)
+  let borderSum = 0;
+  let borderCount = 0;
+  for (let x = 0; x < width; x++) {
+    borderSum += lums[x] + lums[(height - 1) * width + x];
+    borderCount += 2;
+  }
+  for (let y = 1; y < height - 1; y++) {
+    borderSum += lums[y * width] + lums[y * width + (width - 1)];
+    borderCount += 2;
+  }
+  const borderMean = borderCount > 0 ? borderSum / borderCount : 200;
+  const thresh = computeOtsuThreshold(lums);
+
+  // If border is dark/colored (<140), foreground glyphs are brighter than threshold
+  const isInverted = borderMean < 140;
+  const mask = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    mask[i] = isInverted ? (lums[i] > thresh ? 1 : 0) : lums[i] < thresh ? 1 : 0;
+  }
+
+  return { mask, width, height, isInverted };
+}
+
+/**
+ * Finds horizontal row bands of foreground pixels to separate the top Rank from the Suit Pip underneath.
+ * When the second card overlaps the right side of Hero Card 1, this also restricts search to left portion if needed.
+ */
+function findVerticalBands(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+): Array<{ y0: number; y1: number; x0: number; x1: number; pixels: number }> {
+  const rowCounts = new Int32Array(height);
+  for (let y = 0; y < height; y++) {
+    let cnt = 0;
+    for (let x = 0; x < width; x++) {
+      if (mask[y * width + x]) cnt++;
+    }
+    rowCounts[y] = cnt;
+  }
+
+  const minRowPx = Math.max(1, Math.floor(width * 0.03));
+  const bands: Array<{ y0: number; y1: number; x0: number; x1: number; pixels: number }> = [];
+  let inBand = false;
+  let startY = 0;
+
+  for (let y = 0; y < height; y++) {
+    if (!inBand && rowCounts[y] >= minRowPx) {
+      inBand = true;
+      startY = y;
+    } else if (inBand && (rowCounts[y] < minRowPx || y === height - 1)) {
+      const endY = rowCounts[y] >= minRowPx ? y : y - 1;
+      inBand = false;
+      if (endY - startY + 1 >= Math.max(4, Math.floor(height * 0.06))) {
+        let x0 = width;
+        let x1 = 0;
+        let pixels = 0;
+        for (let yy = startY; yy <= endY; yy++) {
+          for (let xx = 0; xx < width; xx++) {
+            if (mask[yy * width + xx]) {
+              if (xx < x0) x0 = xx;
+              if (xx > x1) x1 = xx;
+              pixels++;
+            }
+          }
+        }
+        if (pixels >= 10) {
+          bands.push({ y0: startY, y1: endY, x0, x1, pixels });
+        }
+      }
+    }
+  }
+  return bands;
+}
+
+/**
+ * Strips white-card border noise from the outer edge of the corner mask (e.g. grey rounded border line
+ * or adjacent overlapped card edge) so rank/pip bounding boxes are tight.
+ */
+function stripBorderArtifacts(mask: Uint8Array, width: number, height: number): void {
+  // Clear 1px outer frame where card border shadow often touches
+  for (let x = 0; x < width; x++) {
+    mask[x] = 0;
+    mask[(height - 1) * width + x] = 0;
+  }
+  for (let y = 0; y < height; y++) {
+    mask[y * width] = 0;
+    mask[y * width + (width - 1)] = 0;
+  }
+  // Only clear a column if it's a true card-border line spanning >= 82% of corner height AND reaching the bottom quarter
+  // (never erase the vertical stem of '1' in '10' or 'J'/'K', which sits in the upper rank band!)
+  const bottomStart = Math.floor(height * 0.72);
+  for (let x = 0; x < width; x++) {
+    let colHits = 0;
+    let bottomHits = 0;
+    for (let y = 0; y < height; y++) {
+      if (mask[y * width + x]) {
+        colHits++;
+        if (y >= bottomStart) bottomHits++;
+      }
+    }
+    if (colHits >= height * 0.80 && bottomHits >= Math.max(2, Math.floor((height - bottomStart) * 0.5))) {
+      for (let y = 0; y < height; y++) mask[y * width + x] = 0;
+    }
+  }
+}
+
+/**
+ * Extracts tight bounding box around foreground pixels inside an arbitrary region.
+ */
+function findTightForegroundBox(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  region: { x0: number; y0: number; x1: number; y1: number },
+): { x0: number; y0: number; x1: number; y1: number } | null {
+  let minX = width;
+  let maxX = -1;
+  let minY = height;
+  let maxY = -1;
+  let count = 0;
+  for (let y = Math.max(0, region.y0); y <= Math.min(height - 1, region.y1); y++) {
+    for (let x = Math.max(0, region.x0); x <= Math.min(width - 1, region.x1); x++) {
+      if (mask[y * width + x]) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        count++;
+      }
+    }
+  }
+  if (count < 8 || maxX < minX || maxY < minY) return null;
+  return { x0: minX, y0: minY, x1: maxX, y1: maxY };
+}
+
+/**
+ * Classifies suit pip shape (for 2-color decks or as tiebreaker) from a binary mask region.
+ */
+export function classifyPipShape(
+  mask: Uint8Array,
+  maskWidth: number,
+  box: { x0: number; y0: number; x1: number; y1: number },
+  colorFamily: 'red' | 'black',
+): Suit {
+  const bw = Math.max(1, box.x1 - box.x0 + 1);
+  const bh = Math.max(1, box.y1 - box.y0 + 1);
+
+  const rowWidths = new Float32Array(bh);
+  let maxRowW = 0;
+  let maxRowY = 0;
+
+  for (let ry = 0; ry < bh; ry++) {
+    let minX = bw;
+    let maxX = -1;
+    for (let rx = 0; rx < bw; rx++) {
+      if (mask[(box.y0 + ry) * maskWidth + (box.x0 + rx)]) {
+        if (rx < minX) minX = rx;
+        if (rx > maxX) maxX = rx;
+      }
+    }
+    const w = maxX >= minX ? (maxX - minX + 1) / bw : 0;
+    rowWidths[ry] = w;
+    if (w > maxRowW) {
+      maxRowW = w;
+      maxRowY = ry / bh;
+    }
+  }
+
+  const avgWidthInSlice = (startFrac: number, endFrac: number): number => {
+    const a = Math.max(0, Math.floor(startFrac * bh));
+    const b = Math.min(bh - 1, Math.floor(endFrac * bh));
+    let s = 0;
+    let c = 0;
+    for (let y = a; y <= b; y++) {
+      s += rowWidths[y];
+      c++;
+    }
+    return c > 0 ? s / c : 0;
+  };
+
+  // Measure center-top dip AND bottom-lobe pinch for club vs spade!
+  // On PokerStars 2-color deck:
+  // - Spade (♠) is a single pointed spear on top (`topWidth` small) widening to a smooth rounded belly around `50%-72%` (`midWidth >= upperLobe`) and narrowing to a small stem at bottom (`lowWidth` small).
+  // - Club (♣) has 3 distinct circular lobes: a round top lobe (`topWidth` medium, ~0.35-0.55) AND two wide side lobes lower down (`55%-78%`) separated by a visible horizontal waist pinch (`30%-42%`) OR flat wide bottom lobes (`avgWidthInSlice(0.50, 0.72)` > `0.78`)!
+  const midX = Math.floor((box.x0 + box.x1) / 2);
+  let centerEmptyTopRows = 0;
+  const checkTopRows = Math.max(2, Math.floor(bh * 0.2));
+  for (let ry = 0; ry < checkTopRows; ry++) {
+    let hasCenter = false;
+    for (let dx = -1; dx <= 1; dx++) {
+      const cx = Math.min(box.x1, Math.max(box.x0, midX + dx));
+      if (mask[(box.y0 + ry) * maskWidth + cx]) {
+        hasCenter = true;
+        break;
+      }
+    }
+    if (!hasCenter) centerEmptyTopRows++;
+  }
+
+  const topTipWidth = avgWidthInSlice(0.02, 0.14);
+  const topWidth = avgWidthInSlice(0.05, 0.25);
+  const midWidth = avgWidthInSlice(0.4, 0.6);
+  const lowBellyWidth = avgWidthInSlice(0.50, 0.72);
+  const lowWidth = avgWidthInSlice(0.75, 0.92);
+
+  if (colorFamily === 'red') {
+    const hasTopCleft = centerEmptyTopRows >= Math.max(1, Math.floor(checkTopRows * 0.4));
+    const heartScore =
+      (hasTopCleft ? 2 : 0) +
+      (topWidth > lowWidth * 1.35 ? 1.5 : 0) +
+      (maxRowY < 0.43 ? 1.5 : 0);
+    const diamondScore =
+      (Math.abs(topWidth - lowWidth) < 0.18 ? 1.5 : 0) +
+      (midWidth > topWidth * 1.45 && midWidth > lowWidth * 1.45 ? 2 : 0) +
+      (maxRowY >= 0.43 && maxRowY <= 0.58 ? 1.5 : 0);
+
+    return heartScore >= diamondScore ? 'h' : 'd';
+  }
+
+  // On 2-color PokerStars pips, differentiate Spade (sharp triangular tip, monotonic widening to lower-mid belly)
+  // vs Club (blunt rounded top lobe + lower horizontal waist/cleft).
+  const upperPinch = avgWidthInSlice(0.30, 0.42);
+  const upperLobe = avgWidthInSlice(0.12, 0.25);
+  const topSlope = upperLobe - topTipWidth; // Spade grows sharply from tiny tip; Club is already round near top
+  const hasClubWaist = upperLobe > 0.26 && upperPinch <= upperLobe * 0.99 && lowBellyWidth > upperPinch * 1.08;
+  const isBluntTop = topTipWidth >= 0.24 || (upperLobe >= 0.44 && topSlope < 0.24);
+
+  const spadeScore =
+    (topTipWidth < 0.22 ? 2.2 : 0) +
+    (topSlope >= 0.22 && !hasClubWaist ? 1.5 : 0) +
+    (maxRowY >= 0.45 && maxRowY <= 0.68 && !isBluntTop ? 1 : 0) +
+    (!hasClubWaist ? 1.5 : 0);
+  const clubScore =
+    (hasClubWaist ? 2.8 : 0) +
+    (isBluntTop ? 2.0 : 0) +
+    (topWidth >= 0.36 ? 1.0 : 0);
+
+  return clubScore > spadeScore ? 'c' : 's';
+}
+
+/**
+ * Infers card suit using color distribution + pip shape classification for 2-color decks.
+ */
+export function detectSuit(
+  cardCanvas: HTMLCanvasElement,
+  fourColorDeck: boolean,
+  pipMask?: { mask: Uint8Array; width: number; box: { x0: number; y0: number; x1: number; y1: number } },
+): Suit {
+  const ctx = cardCanvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return 's';
+  const img = ctx.getImageData(0, 0, cardCanvas.width, cardCanvas.height);
+
+  let redCount = 0;
+  let blueCount = 0;
+  let greenCount = 0;
+  let darkCount = 0;
+
+  // Check if a red pip had red channel bleed into green/blue on compressed screen capture (e.g. WebRTC JPEG/VP8):
+  // On compressed screen streams, dark-red Hearts/Diamonds on white card background often have r > g + 22 && r > b + 22 (slightly lower than +35).
+  for (let i = 0; i < img.data.length; i += 4) {
+    const r = img.data[i];
+    const g = img.data[i + 1];
+    const b = img.data[i + 2];
+
+    if (r > 205 && g > 205 && b > 205) continue;
+
+    if (r > g + 22 && r > b + 20 && r > 95) redCount++;
+    else if (b > r + 26 && b > g + 5 && b > 100) blueCount++;
+    else if (g > r + 22 && g > b + 18 && g > 95) greenCount++;
+    else if (r < 110 && g < 110 && b < 110) darkCount++;
+  }
+
+  // Wait for 1-2s if the user didn't turn off fourColorDeck automatically:
+  // Actually let's also handle 2-color PokerStars cards cleanly even if fourColorDeck is toggled on!
+  // Wait: in 2-color PokerStars (see 7d + Kc), Hearts/Diamonds are red and Spades/Clubs are black.
+  if (fourColorDeck) {
+    const max = Math.max(redCount, blueCount, greenCount, darkCount);
+    if (max === 0) return 's';
+    if (max === redCount) {
+      // If a user kept "Mazzo 4 colori" checked while playing on a 2-color deck, still distinguish Heart vs Diamond by shape!
+      return pipMask ? classifyPipShape(pipMask.mask, pipMask.width, pipMask.box, 'red') : 'h';
+    }
+    if (max === blueCount) return 'd';
+    if (max === greenCount) return 'c';
+    // Black pip (darkCount): distinguish Spade vs Club by shape even if 4-color mode is checked!
+    return pipMask ? classifyPipShape(pipMask.mask, pipMask.width, pipMask.box, 'black') : 's';
+  }
+
+  const colorFamily: 'red' | 'black' = redCount > darkCount * 0.30 && redCount >= 6 ? 'red' : 'black';
+
+  if (pipMask) {
+    return classifyPipShape(pipMask.mask, pipMask.width, pipMask.box, colorFamily);
+  }
+  return colorFamily === 'red' ? 'h' : 's';
+}
+
+export function detectSuitByColor(cardCanvas: HTMLCanvasElement, fourColorDeck: boolean): Suit {
+  return detectSuit(cardCanvas, fourColorDeck);
+}
+
+/**
+ * Normalizes OCR text for a single playing card rank (2..9, T/10, J, Q, K, A).
+ */
+export function normalizeRankText(raw: string): Rank | null {
+  const upper = raw.toUpperCase().trim();
+  if (!upper) return null;
+
+  if (
+    upper.includes('10') ||
+    upper.includes('1O') ||
+    upper.includes('IO') ||
+    upper.includes('T0') ||
+    upper.includes('TO') ||
+    upper === '0' ||
+    upper === 'O'
+  ) {
+    return 'T';
+  }
+
+  const clean = upper.replace(/[^0-9AKQJTILOSBZG]/g, '');
+  if (!clean) return null;
+
+  const charMap: Record<string, Rank> = {
+    A: 'A',
+    K: 'K',
+    Q: 'Q',
+    J: 'J',
+    T: 'T',
+    '9': '9',
+    '8': '8',
+    B: '8',
+    '7': '7',
+    '6': '6',
+    G: '6',
+    '5': '5',
+    S: '5',
+    '4': '4',
+    '3': '3',
+    '2': '2',
+    Z: '2',
+    I: 'J',
+    L: 'J',
+    '1': 'T',
+    '0': 'T',
+    O: 'Q',
+  };
+
+  if (clean.length >= 2 && (clean[0] === '1' || clean[0] === 'I' || clean[0] === 'T') && (clean[1] === '0' || clean[1] === 'O')) {
+    return 'T';
+  }
+
+  return charMap[clean[0]] ?? null;
+}
+
+export function parseNumericText(raw: string): number | null {
+  // Handle currency amounts and multi-line Pot boxes (e.g. "Pot: €0.11\nContributed: €0.04")
+  const firstLine = raw.split(/\r?\n/).find((l) => /\d/.test(l)) ?? raw;
+  let str = firstLine.trim().replace(/\s+/g, '');
+  if (!str) return null;
+  const suffixMatch = str.match(/([kKmM])$/);
+  const suffix = suffixMatch ? suffixMatch[1].toLowerCase() : '';
+  // Remove currency symbols and label prefixes before extracting first numeric token
+  const numTokenMatch = str.match(/(\d+(?:[.,]\d+)*)/);
+  if (!numTokenMatch) return null;
+  str = numTokenMatch[1];
+
+  // Handle thousand separators like 1,250.50 or 1.250,50
+  if (str.includes(',') && str.includes('.')) {
+    if (str.lastIndexOf(',') > str.lastIndexOf('.')) {
+      str = str.replace(/\./g, '').replace(',', '.');
+    } else {
+      str = str.replace(/,/g, '');
+    }
+  } else if (str.includes(',')) {
+    const parts = str.split(',');
+    // e.g. 1,250 -> thousands; 12,50 -> decimal
+    str = parts.length === 2 && parts[1].length === 3 ? parts.join('') : parts.join('.');
+  }
+
+  const val = parseFloat(str);
+  if (Number.isNaN(val)) return null;
+  if (suffix === 'k') return val * 1000;
+  if (suffix === 'm') return val * 1_000_000;
+  return val;
+}
+
+export async function readNumericRoi(
+  sourceCanvas: HTMLCanvasElement,
+  roi: RoiBox,
+  bigBlind = 0,
+): Promise<number | null> {
+  const cropped = cropRoiToCanvas(sourceCanvas, roi, 4);
+  const ctx = cropped.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+
+  const img = ctx.getImageData(0, 0, cropped.width, cropped.height);
+  const { mask, width, height } = extractForegroundMask(img);
+
+  // Check if there is actually foreground text (prevents reading empty space / chip icon artifacts as random digits)
+  let fgCount = 0;
+  for (let i = 0; i < mask.length; i++) {
+    if (mask[i]) fgCount++;
+  }
+  const fgRatio = fgCount / Math.max(1, mask.length);
+  if (fgRatio < 0.01 || fgRatio > 0.65) return null;
+
+  // Isolate the exact text band:
+  // - For Pot boxes ("Pot: €0.08\nContributed: €0"), take the TOP band (`bands[0]`).
+  // - For Seat stacks (if nameplate leaked bottom of nickname above stack), take the BOTTOM band (`bands[bands.length - 1]`).
+  const bands = findVerticalBands(mask, width, height);
+  const targetBand =
+    roi.category === 'pot' && bands.length >= 2
+      ? bands[0]
+      : roi.category === 'seat_stack' && bands.length >= 2
+        ? bands[bands.length - 1]
+        : { x0: 0, y0: 0, x1: width - 1, y1: height - 1 };
+  const tw = Math.max(1, targetBand.x1 - targetBand.x0 + 1);
+  const th = Math.max(1, targetBand.y1 - targetBand.y0 + 1);
+
+  const pad = 14;
+  const out = document.createElement('canvas');
+  out.width = tw + pad * 2;
+  out.height = th + pad * 2;
+  const octx = out.getContext('2d');
+  if (octx) {
+    octx.fillStyle = '#ffffff';
+    octx.fillRect(0, 0, out.width, out.height);
+    const outImg = octx.getImageData(pad, pad, tw, th);
+    for (let y = 0; y < th; y++) {
+      for (let x = 0; x < tw; x++) {
+        const v = mask[(targetBand.y0 + y) * width + (targetBand.x0 + x)] ? 0 : 255;
+        const dst = (y * tw + x) * 4;
+        outImg.data[dst] = v;
+        outImg.data[dst + 1] = v;
+        outImg.data[dst + 2] = v;
+        outImg.data[dst + 3] = 255;
+      }
+    }
+    octx.putImageData(outImg, pad, pad);
+  }
+
+  const worker = await getNumWorker();
+  const { data } = await worker.recognize(out);
+  if ((data.confidence ?? 0) < 42) return null;
+
+  // Reject OCR text that has lots of stray non-numeric garbage or zero digits
+  const rawTrimmed = data.text.trim();
+  if (!/\d/.test(rawTrimmed)) return null;
+
+  const parsed = parseNumericText(rawTrimmed);
+  if (parsed === null) return null;
+
+  // On micro/low stakes (e.g. "€0.01" / "€0.02" / "€0.09" / "€0.77"), Tesseract sometimes drops the decimal point
+  // when a tiny dot is blurred by WebRTC ("0.02" -> "002" -> 2, or "0.09" -> "009" -> 9)
+  const cleanedNumToken = rawTrimmed.replace(/[^0-9.,]/g, '');
+  if (/^0\d{2}$/.test(cleanedNumToken) && !cleanedNumToken.includes('.') && !cleanedNumToken.includes(',')) {
+    return Number((parseInt(cleanedNumToken, 10) / 100).toFixed(2));
+  }
+
+  // Reject impossible OCR spikes (e.g. player nickname/avatar border misread as "29758" -> 1,487,900 BB!)
+  const hadDecimal = /[.,]\d{1,2}/.test(rawTrimmed);
+  const hasMultiplier = /[kKmM]/.test(rawTrimmed);
+  if (bigBlind > 0 && !hasMultiplier) {
+    const bbCount = parsed / bigBlind;
+    // Without an explicit decimal point or k/M suffix, > 1500 BB on a cash table is an OCR glitch (e.g. missed decimal or nickname)
+    if (!hadDecimal && bbCount > 1500) return null;
+    // Even with a decimal, > 5000 BB is impossible on standard 6-max cash tables
+    if (bbCount > 5000) return null;
+  }
+  if (roi.category === 'pot' && parsed > 1000) return null;
+  return parsed;
+}
+
+/**
+ * Renders a tightly cropped, binarized, padded rank canvas ready for single-word OCR.
+ */
+function buildPaddedRankCanvas(
+  mask: Uint8Array,
+  maskWidth: number,
+  box: { x0: number; y0: number; x1: number; y1: number },
+): HTMLCanvasElement {
+  const bw = Math.max(1, box.x1 - box.x0 + 1);
+  const bh = Math.max(1, box.y1 - box.y0 + 1);
+
+  const rawCanvas = document.createElement('canvas');
+  rawCanvas.width = bw;
+  rawCanvas.height = bh;
+  const rctx = rawCanvas.getContext('2d')!;
+  const img = rctx.createImageData(bw, bh);
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      const on = mask[(box.y0 + y) * maskWidth + (box.x0 + x)] === 1;
+      const v = on ? 0 : 255;
+      const idx = (y * bw + x) * 4;
+      img.data[idx] = v;
+      img.data[idx + 1] = v;
+      img.data[idx + 2] = v;
+      img.data[idx + 3] = 255;
+    }
+  }
+  rctx.putImageData(img, 0, 0);
+
+  const targetH = 64;
+  const scale = targetH / bh;
+  const targetW = Math.max(16, Math.round(bw * scale));
+  const pad = 18;
+
+  const finalCanvas = document.createElement('canvas');
+  finalCanvas.width = targetW + pad * 2;
+  finalCanvas.height = targetH + pad * 2;
+  const fctx = finalCanvas.getContext('2d')!;
+  fctx.fillStyle = '#ffffff';
+  fctx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
+  fctx.imageSmoothingEnabled = false;
+  fctx.drawImage(rawCanvas, 0, 0, bw, bh, pad, pad, targetW, targetH);
+
+  return finalCanvas;
+}
+
+export async function readCardRoiWithDebug(
+  sourceCanvas: HTMLCanvasElement,
+  roi: RoiBox,
+  fourColorDeck: boolean,
+): Promise<CardReadDebug> {
+  if (!hasCardFace(sourceCanvas, roi)) {
+    return {
+      roiId: roi.id,
+      label: roi.label,
+      hasCard: false,
+      rawRankText: '',
+      confidence: 0,
+      detectedCard: null,
+    };
+  }
+
+  const cropped = cropRoiToCanvas(sourceCanvas, roi, 3);
+  const cctx = cropped.getContext('2d', { willReadFrequently: true });
+  if (!cctx) {
+    return {
+      roiId: roi.id,
+      label: roi.label,
+      hasCard: false,
+      rawRankText: '',
+      confidence: 0,
+      detectedCard: null,
+    };
+  }
+
+  // If a card is tilted/overlapped at the bottom (like Hero Carta 1 `6` tilted -10 deg under `A` or `K`),
+  // crop top-left index safely and reject `T` unless width is genuinely wide (`rankAspectRatio >= 0.78`)
+  // and `fastMatch` actually scored `T` or Tesseract saw `10`.
+  const isHeroHalfCard = roi.category === 'hero_card';
+  const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroHalfCard ? 0.72 : 0.56)));
+  const cornerH = Math.max(16, Math.floor(cropped.height * (isHeroHalfCard ? 0.58 : 0.56)));
+  const cornerImg = cctx.getImageData(0, 0, cornerW, cornerH);
+  const { mask, width, height } = extractForegroundMask(cornerImg);
+  stripBorderArtifacts(mask, width, height);
+  const bands = findVerticalBands(mask, width, height);
+
+  // Filter rank bands by vertical position and height:
+  // If `rankBand` has dark pixels spanning < 15% height right at top edge (top card border), skip to next band!
+  const validBands = bands.filter((b) => {
+    const bh = b.y1 - b.y0 + 1;
+    const bw = b.x1 - b.x0 + 1;
+    // Top border horizontal line is very thin vertically (bh <= 3) and wide
+    if (b.y0 <= 2 && bh <= 3 && bw > bh * 3) return false;
+    return true;
+  });
+
+  const rankBand = validBands[0] ?? bands[0] ?? {
+    x0: Math.floor(width * 0.08),
+    y0: Math.floor(height * 0.05),
+    x1: Math.floor(width * 0.85),
+    y1: Math.floor(height * 0.52),
+    pixels: 0,
+  };
+
+  const bandWidth = rankBand.x1 - rankBand.x0 + 1;
+  const bandHeight = rankBand.y1 - rankBand.y0 + 1;
+  const effectiveRankBox =
+    validBands.length === 1 && bandWidth > bandHeight * 1.45
+      ? { ...rankBand, x1: rankBand.x0 + Math.floor(bandWidth * 0.52) }
+      : rankBand;
+
+  const pipBox =
+    validBands.length >= 2
+      ? validBands[1]
+      : validBands.length === 1 && bandWidth > bandHeight * 1.45
+        ? { ...rankBand, x0: rankBand.x0 + Math.floor(bandWidth * 0.52) }
+        : undefined;
+
+  // Preserve narrow '1' in '10' and discard only outer edge slivers.
+  const cleanRankBox = (() => {
+    const colCounts = new Int32Array(width);
+    for (let y = rankBand.y0; y <= rankBand.y1; y++) {
+      for (let x = rankBand.x0; x <= rankBand.x1; x++) {
+        if (mask[y * width + x]) colCounts[x]++;
+      }
+    }
+    const segs: Array<{ x0: number; x1: number; pixels: number }> = [];
+    let inSeg = false;
+    let sx = 0;
+    for (let x = rankBand.x0; x <= rankBand.x1; x++) {
+      if (!inSeg && colCounts[x] > 0) {
+        inSeg = true;
+        sx = x;
+      } else if (inSeg && (colCounts[x] === 0 || x === rankBand.x1)) {
+        const ex = colCounts[x] > 0 ? x : x - 1;
+        inSeg = false;
+        let px = 0;
+        for (let xx = sx; xx <= ex; xx++) px += colCounts[xx];
+        segs.push({ x0: sx, x1: ex, pixels: px });
+      }
+    }
+    const boxH = Math.max(1, rankBand.y1 - rankBand.y0 + 1);
+    const filtered = segs.filter((s, idx) => {
+      if (segs.length <= 1) return true;
+      const segW = s.x1 - s.x0 + 1;
+      if (idx === 0 && segs.length > 1) {
+        const gapToNext = segs[1].x0 - s.x1;
+        const isTinySliver = segW <= 2 && gapToNext >= 3;
+        const isFarBorderLine = segW <= 4 && gapToNext > boxH * 0.42;
+        if (isTinySliver || isFarBorderLine) return false;
+      }
+      if (idx === segs.length - 1 && segs.length > 1) {
+        const gapFromPrev = s.x0 - segs[idx - 1].x1;
+        const isRightBorder = segW <= 3 && gapFromPrev >= 3;
+        if (isRightBorder) return false;
+      }
+      return true;
+    });
+    if (filtered.length === 0) return effectiveRankBox;
+    const nx0 = filtered[0].x0;
+    const nx1 = filtered[filtered.length - 1].x1;
+    return (
+      findTightForegroundBox(mask, width, height, {
+        x0: nx0,
+        y0: rankBand.y0,
+        x1: nx1,
+        y1: rankBand.y1,
+      }) ?? effectiveRankBox
+    );
+  })();
+
+  const finalRankBox =
+    bands.length === 1 && bandWidth > bandHeight * 1.45 ? effectiveRankBox : cleanRankBox;
+
+  const rankW = finalRankBox.x1 - finalRankBox.x0 + 1;
+  const rankH = finalRankBox.y1 - finalRankBox.y0 + 1;
+  const rankAspectRatio = rankW / Math.max(1, rankH);
+
+  const paddedRankCanvas = buildPaddedRankCanvas(mask, width, finalRankBox);
+  const fastMatch = matchRankFast(mask, width, finalRankBox);
+
+  let rank: Rank | null = null;
+  let rawRankText = '';
+  let confidence = 0;
+
+  // On Hero Carta 2 (`10c` read as `8s`), `10` has two characters ('1' and '0'):
+  // if `segs` has 2 wide components (left '1' + right '0' where right component is wide/oval '0') OR if fastMatch/OCR picks '8' on a wide glyph ('rankAspectRatio >= 0.78'),
+  // check the left vs right half of `finalRankBox`:
+  // An '8' is horizontally symmetric (left half fill ~ right half fill, middle narrow pinch, NO vertical white gap between two halves)!
+  // A '10' has a clear vertical empty column (0 foreground pixels) OR near-empty gap separating '1' on the left from '0' on the right!
+  const hasTwoHorizontalComponents = (() => {
+    const rw = finalRankBox.x1 - finalRankBox.x0 + 1;
+    if (rw < 8) return false;
+    let sawLeft = false;
+    let sawGap = false;
+    for (let x = finalRankBox.x0 + 1; x <= finalRankBox.x1 - 1; x++) {
+      let hits = 0;
+      for (let y = finalRankBox.y0; y <= finalRankBox.y1; y++) {
+        if (mask[y * width + x]) hits++;
+      }
+      if (hits > 0 && !sawGap) sawLeft = true;
+      else if (sawLeft && hits === 0) sawGap = true;
+      else if (sawGap && hits > 0) return true;
+    }
+    return false;
+  })();
+
+  const fastTenValid = fastMatch?.rank !== 'T' || rankAspectRatio >= 0.68 || hasTwoHorizontalComponents;
+  const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.56 && !hasTwoHorizontalComponents);
+  if (fastMatch && fastMatch.score >= 0.80 && fastTenValid && fastEightValid) {
+    rank = fastMatch.rank;
+    rawRankText = `TPL:${fastMatch.rank}`;
+    confidence = Math.round(fastMatch.score * 100);
+  } else {
+    const worker = await getRankWorker();
+    const { data } = await worker.recognize(paddedRankCanvas);
+    rawRankText = data.text.trim();
+    confidence = Math.round(data.confidence ?? 0);
+    // Reject 0% / ultra-low confidence hallucinations (e.g. raw="1", 0% on card back)
+    rank = confidence >= 25 ? normalizeRankText(rawRankText) : null;
+
+    if (hasTwoHorizontalComponents && (rank === '8' || rank === '6' || rank === 'Q' || rank === null)) {
+      rank = 'T';
+    } else if (rank === 'T' && !hasTwoHorizontalComponents && rankAspectRatio < 0.70 && !rawRankText.includes('10') && !rawRankText.toUpperCase().includes('T')) {
+      rank = 'J';
+    }
+
+    if (!rank && fastMatch && fastMatch.score >= 0.52 && (fastMatch.rank !== 'T' || rankAspectRatio >= 0.68 || hasTwoHorizontalComponents)) {
+      rank = fastMatch.rank;
+      rawRankText = `TPL~:${fastMatch.rank}`;
+      confidence = Math.round(fastMatch.score * 100);
+    }
+  }
+
+  // Also check if `rankBand` actually starts at the very top of a tilted/rotated Hero card where top 3px had empty space,
+  // or if `mask` has dark pixels touching the top edge (card-border corner) that merged with `rankBand`!
+  // If `effectiveRankBox` is tiny or confidence is 0, retry OCR directly on the cropped grayscale corner top-half (skipping binary mask distortions)!
+  if (!rank || confidence < 45) {
+    const grayRetry = document.createElement('canvas');
+    grayRetry.width = Math.max(24, finalRankBox.x1 - finalRankBox.x0 + 1 + 20);
+    grayRetry.height = Math.max(24, finalRankBox.y1 - finalRankBox.y0 + 1 + 20);
+    const gctx = grayRetry.getContext('2d');
+    if (gctx) {
+      gctx.fillStyle = '#ffffff';
+      gctx.fillRect(0, 0, grayRetry.width, grayRetry.height);
+      const rw = Math.max(1, finalRankBox.x1 - finalRankBox.x0 + 1);
+      const rh = Math.max(1, finalRankBox.y1 - finalRankBox.y0 + 1);
+      gctx.drawImage(cropped, finalRankBox.x0, finalRankBox.y0, rw, rh, 10, 10, rw, rh);
+      const worker = await getRankWorker();
+      const { data: retryData } = await worker.recognize(grayRetry);
+      const retryRank = normalizeRankText(retryData.text.trim());
+      if (retryRank && Math.round(retryData.confidence ?? 0) > confidence) {
+        if (!(retryRank === 'T' && rankAspectRatio < 0.72 && !retryData.text.includes('10'))) {
+          rank = retryRank;
+          rawRankText = retryData.text.trim();
+          confidence = Math.round(retryData.confidence ?? 0);
+        }
+      }
+    }
+  }
+  // Suit detection: focus on the corner/pip area (avoid background felt or overlapping adjacent card!)
+  const suitCanvas = document.createElement('canvas');
+  suitCanvas.width = cornerW;
+  suitCanvas.height = cornerH;
+  const sctx = suitCanvas.getContext('2d', { willReadFrequently: true });
+  if (sctx) {
+    sctx.drawImage(cropped, 0, 0, cornerW, cornerH, 0, 0, cornerW, cornerH);
+  }
+
+  // If pipBox wasn't cleanly found via vertical bands, scan the lower half of the corner for a pip
+  const resolvedPipBox =
+    pipBox ??
+    findTightForegroundBox(mask, width, height, {
+      x0: Math.max(0, finalRankBox.x0 - 3),
+      y0: Math.min(height - 1, finalRankBox.y1 + 2),
+      x1: Math.min(width - 1, finalRankBox.x1 + 6),
+      y1: height - 1,
+    }) ??
+    undefined;
+
+  // Re-binarize the tight pip box locally for sharper pip waist/tip separation (prevents Otsu bloat from card corner text)
+  let pipMaskArg: { mask: Uint8Array; width: number; box: { x0: number; y0: number; x1: number; y1: number } } | undefined =
+    resolvedPipBox ? { mask, width, box: resolvedPipBox } : undefined;
+
+  let suitColorCanvas = suitCanvas;
+  if (resolvedPipBox && resolvedPipBox.x1 > resolvedPipBox.x0 + 3 && resolvedPipBox.y1 > resolvedPipBox.y0 + 3) {
+    const pw = resolvedPipBox.x1 - resolvedPipBox.x0 + 1;
+    const ph = resolvedPipBox.y1 - resolvedPipBox.y0 + 1;
+    const pipCrop = document.createElement('canvas');
+    pipCrop.width = pw;
+    pipCrop.height = ph;
+    const pctx = pipCrop.getContext('2d', { willReadFrequently: true });
+    if (pctx) {
+      pctx.drawImage(suitCanvas, resolvedPipBox.x0, resolvedPipBox.y0, pw, ph, 0, 0, pw, ph);
+      suitColorCanvas = pipCrop;
+      const localPipImg = pctx.getImageData(0, 0, pw, ph);
+      const localExtracted = extractForegroundMask(localPipImg);
+      const tightLocalBox = findTightForegroundBox(localExtracted.mask, pw, ph, {
+        x0: 0,
+        y0: 0,
+        x1: pw - 1,
+        y1: ph - 1,
+      });
+      if (tightLocalBox) {
+        pipMaskArg = { mask: localExtracted.mask, width: pw, box: tightLocalBox };
+      }
+    }
+  }
+
+  const suit = detectSuit(suitColorCanvas, fourColorDeck, pipMaskArg);
+
+  const detectedCard: Card | null = rank ? { rank, suit } : null;
+
+  return {
+    roiId: roi.id,
+    label: roi.label,
+    hasCard: true,
+    rawRankText,
+    confidence,
+    detectedCard,
+    previewDataUrl: paddedRankCanvas.toDataURL(),
+  };
+}
+
+export async function readCardRoi(
+  sourceCanvas: HTMLCanvasElement,
+  roi: RoiBox,
+  fourColorDeck: boolean,
+): Promise<Card | null> {
+  const res = await readCardRoiWithDebug(sourceCanvas, roi, fourColorDeck);
+  return res.detectedCard;
+}
