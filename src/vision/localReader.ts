@@ -604,6 +604,7 @@ export function isolateRightmostNumericWord(
   mask: Uint8Array,
   width: number,
   targetBand: { x0: number; y0: number; x1: number; y1: number },
+  img?: ImageData,
 ): { x0: number; y0: number; x1: number; y1: number } {
   const tw = Math.max(1, targetBand.x1 - targetBand.x0 + 1);
   const th = Math.max(1, targetBand.y1 - targetBand.y0 + 1);
@@ -611,7 +612,14 @@ export function isolateRightmostNumericWord(
   const colActive = new Uint8Array(tw);
   for (let x = 0; x < tw; x++) {
     for (let y = 0; y < th; y++) {
-      if (mask[(targetBand.y0 + y) * width + (targetBand.x0 + x)]) {
+      const idx = (targetBand.y0 + y) * width + (targetBand.x0 + x);
+      if (mask[idx]) {
+        // On seat_bet ROIs, skip PokerStars blue/red/gold circular chip icons (`sat > 35`) so only white bet text remains!
+        if (img) {
+          const p = idx * 4;
+          const sat = Math.max(img.data[p], img.data[p + 1], img.data[p + 2]) - Math.min(img.data[p], img.data[p + 1], img.data[p + 2]);
+          if (sat > 42) continue;
+        }
         colActive[x] = 1;
         break;
       }
@@ -684,11 +692,16 @@ export async function readNumericRoi(
         ? validBands[validBands.length - 1]
         : { x0: 0, y0: 0, x1: width - 1, y1: height - 1 };
 
-  const numericBand = roi.category === 'pot' ? isolateRightmostNumericWord(mask, width, targetBand) : targetBand;
+  const numericBand =
+    roi.category === 'pot' || roi.category === 'seat_bet'
+      ? isolateRightmostNumericWord(mask, width, targetBand, roi.category === 'seat_bet' ? img : undefined)
+      : targetBand;
 
   const nw = Math.max(1, numericBand.x1 - numericBand.x0 + 1);
   const nh = Math.max(1, numericBand.y1 - numericBand.y0 + 1);
 
+  // On seat_bet ROIs, also zero out saturated chip icon pixels from the rendered OCR canvas
+  const stripSaturatedChip = roi.category === 'seat_bet';
   const pad = 16;
   const out = document.createElement('canvas');
   out.width = nw + pad * 2;
@@ -702,7 +715,14 @@ export async function readNumericRoi(
       for (let x = 0; x < nw; x++) {
         const sy = numericBand.y0 + y;
         const sx = numericBand.x0 + x;
-        const v = mask[sy * width + sx] ? 0 : 255;
+        const idx = sy * width + sx;
+        let on = mask[idx] === 1;
+        if (on && stripSaturatedChip) {
+          const p = idx * 4;
+          const sat = Math.max(img.data[p], img.data[p + 1], img.data[p + 2]) - Math.min(img.data[p], img.data[p + 1], img.data[p + 2]);
+          if (sat > 42) on = false;
+        }
+        const v = on ? 0 : 255;
         const dst = (y * nw + x) * 4;
         outImg.data[dst] = v;
         outImg.data[dst + 1] = v;

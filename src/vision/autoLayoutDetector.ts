@@ -469,6 +469,124 @@ function detectNameplateStackBox(
   };
 }
 
+export function detectDealerSeatOnTable(
+  canvas: HTMLCanvasElement,
+  bounds: TableBounds,
+): number | null {
+  if (typeof document === 'undefined' || bounds.confidence < 0.7 || canvas.width === 0 || canvas.height === 0) {
+    return null;
+  }
+  const dw = 180;
+  const dh = 100;
+  const tmp = document.createElement('canvas');
+  tmp.width = dw;
+  tmp.height = dh;
+  const ctx = tmp.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(canvas, 0, 0, dw, dh);
+  const data = ctx.getImageData(0, 0, dw, dh).data;
+
+  const { feltX, feltY, feltW, feltH } = bounds;
+  // PokerStars Dealer button ("D" white/red disc) sits near the inner edge of the seat's felt arc
+  const seatDealerSearch: Array<{ seat: number; x: number; y: number; w: number; h: number }> = [
+    { seat: 0, x: feltX + feltW * 0.56, y: feltY + feltH * 0.68, w: feltW * 0.14, h: feltH * 0.22 },
+    { seat: 1, x: feltX + feltW * 0.14, y: feltY + feltH * 0.54, w: feltW * 0.16, h: feltH * 0.22 },
+    { seat: 2, x: feltX + feltW * 0.14, y: feltY + feltH * 0.24, w: feltW * 0.16, h: feltH * 0.22 },
+    { seat: 3, x: feltX + feltW * 0.34, y: feltY + feltH * 0.12, w: feltW * 0.18, h: feltH * 0.16 },
+    { seat: 4, x: feltX + feltW * 0.70, y: feltY + feltH * 0.24, w: feltW * 0.16, h: feltH * 0.22 },
+    { seat: 5, x: feltX + feltW * 0.70, y: feltY + feltH * 0.50, w: feltW * 0.16, h: feltH * 0.22 },
+  ];
+
+  let bestSeat: number | null = null;
+  let bestScore = 0;
+
+  for (const z of seatDealerSearch) {
+    const x0 = Math.max(0, Math.floor(z.x * dw));
+    const y0 = Math.max(0, Math.floor(z.y * dh));
+    const x1 = Math.min(dw - 1, Math.ceil((z.x + z.w) * dw));
+    const y1 = Math.min(dh - 1, Math.ceil((z.y + z.h) * dh));
+
+    // PokerStars dealer puck has a crisp bright-white ring/disc adjacent to a red "D" dot (`r > g + 35 && r > b + 35`)
+    let redHits = 0;
+    let whiteHits = 0;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const i = (y * dw + x) * 4;
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        if (r > g + 35 && r > b + 35 && r >= 130) redHits++;
+        else if (r > 205 && g > 205 && b > 205) whiteHits++;
+      }
+    }
+    if (redHits >= 2 && whiteHits >= 4) {
+      const score = redHits * 2 + whiteHits;
+      if (score > bestScore) {
+        bestScore = score;
+        bestSeat = z.seat;
+      }
+    }
+  }
+
+  return bestSeat;
+}
+
+/**
+ * Checks whether a seat still has live hole cards / active nameplate (not folded or sitting out).
+ */
+export function detectActiveSeats(
+  canvas: HTMLCanvasElement,
+  bounds: TableBounds,
+): boolean[] {
+  const active = [true, true, true, true, true, true];
+  if (typeof document === 'undefined' || bounds.confidence < 0.7 || canvas.width === 0 || canvas.height === 0) {
+    return active;
+  }
+  const dw = 180;
+  const dh = 100;
+  const tmp = document.createElement('canvas');
+  tmp.width = dw;
+  tmp.height = dh;
+  const ctx = tmp.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return active;
+  ctx.drawImage(canvas, 0, 0, dw, dh);
+  const data = ctx.getImageData(0, 0, dw, dh).data;
+
+  const { feltX, feltY, feltW, feltH } = bounds;
+  // Opponent card-backs sit directly above each opponent's nameplate (Seat 1..5)
+  const cardBackZones: Array<{ seat: number; x: number; y: number; w: number; h: number }> = [
+    { seat: 1, x: feltX - feltW * 0.02, y: feltY + feltH * 0.45, w: feltW * 0.22, h: feltH * 0.20 },
+    { seat: 2, x: feltX - feltW * 0.02, y: feltY + feltH * 0.12, w: feltW * 0.22, h: feltH * 0.20 },
+    { seat: 3, x: feltX + feltW * 0.36, y: Math.max(0, feltY - feltH * 0.08), w: feltW * 0.24, h: feltH * 0.18 },
+    { seat: 4, x: feltX + feltW * 0.76, y: feltY + feltH * 0.12, w: feltW * 0.22, h: feltH * 0.20 },
+    { seat: 5, x: feltX + feltW * 0.76, y: feltY + feltH * 0.45, w: feltW * 0.22, h: feltH * 0.20 },
+  ];
+
+  for (const z of cardBackZones) {
+    const x0 = Math.max(0, Math.floor(z.x * dw));
+    const y0 = Math.max(0, Math.floor(z.y * dh));
+    const x1 = Math.min(dw - 1, Math.ceil((z.x + z.w) * dw));
+    const y1 = Math.min(dh - 1, Math.ceil((z.y + z.h) * dh));
+    let redCardBackPixels = 0;
+    let brightActionText = 0;
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const i = (y * dw + x) * 4;
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        // Red PokerStars card backs OR bright white/green nameplate action text (e.g. "Check", "Call", "Raise")
+        if (r > g + 30 && r > b + 30 && r >= 110) redCardBackPixels++;
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        if (sat < 35 && r >= 155) brightActionText++;
+      }
+    }
+    active[z.seat] = redCardBackPixels >= 3 || brightActionText >= 12;
+  }
+
+  return active;
+}
+
 /**
  * Automatically adapts all ROIs (Hero cards, Board cards, Pot, Stacks, Bets)
  * to the live video frame using actual felt geometry + detected visual boxes.
@@ -476,7 +594,7 @@ function detectNameplateStackBox(
 export function autoAdaptRoisToFrame(
   canvas: HTMLCanvasElement,
   currentRois: RoiBox[],
-): { rois: RoiBox[]; bounds: TableBounds; detectedHeroCards: number; detectedBoardCards: number } {
+): { rois: RoiBox[]; bounds: TableBounds; detectedHeroCards: number; detectedBoardCards: number; dealerSeat: number | null } {
   const bounds = detectTableBounds(canvas);
   const { feltX, feltY, feltW, feltH } = bounds;
 
@@ -521,7 +639,7 @@ export function autoAdaptRoisToFrame(
           h: Math.min(1 - (feltY + feltH * 0.72), feltH * 0.36),
         },
         fallbackStack: { x: feltX + feltW * 0.43, y: feltY + feltH * 0.87, w: feltW * 0.16, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.43, y: feltY + feltH * 0.65, w: feltW * 0.16, h: feltH * 0.085 },
+        bet: { x: feltX + feltW * 0.41, y: feltY + feltH * 0.64, w: feltW * 0.20, h: feltH * 0.095 },
       },
       {
         seat: 1,
@@ -532,7 +650,7 @@ export function autoAdaptRoisToFrame(
           h: feltH * 0.28,
         },
         fallbackStack: { x: Math.max(0, feltX + feltW * 0.02), y: feltY + feltH * 0.64, w: feltW * 0.16, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.14, y: feltY + feltH * 0.56, w: feltW * 0.13, h: feltH * 0.08 },
+        bet: { x: feltX + feltW * 0.19, y: feltY + feltH * 0.56, w: feltW * 0.16, h: feltH * 0.09 },
       },
       {
         seat: 2,
@@ -543,7 +661,7 @@ export function autoAdaptRoisToFrame(
           h: feltH * 0.34,
         },
         fallbackStack: { x: Math.max(0, feltX + feltW * 0.02), y: feltY + feltH * 0.25, w: feltW * 0.16, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.17, y: feltY + feltH * 0.25, w: feltW * 0.14, h: feltH * 0.08 },
+        bet: { x: feltX + feltW * 0.20, y: feltY + feltH * 0.27, w: feltW * 0.16, h: feltH * 0.09 },
       },
       {
         seat: 3,
@@ -554,7 +672,7 @@ export function autoAdaptRoisToFrame(
           h: feltH * 0.34,
         },
         fallbackStack: { x: feltX + feltW * 0.40, y: Math.max(0, feltY + feltH * 0.02), w: feltW * 0.16, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.42, y: feltY + feltH * 0.14, w: feltW * 0.16, h: feltH * 0.08 },
+        bet: { x: feltX + feltW * 0.41, y: feltY + feltH * 0.16, w: feltW * 0.18, h: feltH * 0.085 },
       },
       {
         seat: 4,
@@ -565,7 +683,7 @@ export function autoAdaptRoisToFrame(
           h: feltH * 0.34,
         },
         fallbackStack: { x: feltX + feltW * 0.78, y: feltY + feltH * 0.25, w: feltW * 0.16, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.66, y: feltY + feltH * 0.25, w: feltW * 0.14, h: feltH * 0.08 },
+        bet: { x: feltX + feltW * 0.64, y: feltY + feltH * 0.27, w: feltW * 0.16, h: feltH * 0.09 },
       },
       {
         seat: 5,
@@ -576,7 +694,7 @@ export function autoAdaptRoisToFrame(
           h: feltH * 0.34,
         },
         fallbackStack: { x: feltX + feltW * 0.78, y: feltY + feltH * 0.65, w: feltW * 0.16, h: feltH * 0.065 },
-        bet: { x: feltX + feltW * 0.69, y: feltY + feltH * 0.56, w: feltW * 0.13, h: feltH * 0.08 },
+        bet: { x: feltX + feltW * 0.64, y: feltY + feltH * 0.56, w: feltW * 0.16, h: feltH * 0.09 },
       },
     ];
 
@@ -747,5 +865,11 @@ export function autoAdaptRoisToFrame(
     r.h = Number(Math.max(0.025, Math.min(1 - r.y, r.h)).toFixed(4));
   }
 
-  return { rois: adapted, bounds, detectedHeroCards, detectedBoardCards };
+  return {
+    rois: adapted,
+    bounds,
+    detectedHeroCards,
+    detectedBoardCards,
+    dealerSeat: detectDealerSeatOnTable(canvas, bounds),
+  };
 }

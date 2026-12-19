@@ -11,11 +11,11 @@ interface AdvicePanelProps {
 export const AdvicePanel: React.FC<AdvicePanelProps> = ({ advice, street, handNumber }) => {
   if (!advice) {
     return (
-      <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-6 flex flex-col items-center justify-center text-center min-h-[320px]">
-        <Compass className="w-10 h-10 text-slate-600 mb-3" />
-        <h3 className="text-lg font-semibold text-slate-200">Motore Operativo Pronto</h3>
-        <p className="text-sm text-slate-400 mt-1 max-w-md">
-          Premi <span className="text-emerald-400 font-semibold">Play</span> per avviare la lettura live dello schermo oppure attiva il <span className="text-sky-400 font-semibold">Tavolo Simulato</span> per testare subito analisi ed equity in tempo reale.
+      <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-6 flex flex-col items-center justify-center text-center min-h-[260px]">
+        <Compass className="w-9 h-9 text-slate-600 mb-3" />
+        <h3 className="text-base font-semibold text-slate-200">Indicazioni Operative in Attesa</h3>
+        <p className="text-xs text-slate-400 mt-1 max-w-sm">
+          Premi <span className="text-emerald-400 font-semibold">Play</span> in alto e condividi la finestra del tavolo per ricevere le azioni in tempo reale.
         </p>
       </div>
     );
