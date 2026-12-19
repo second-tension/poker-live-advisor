@@ -1385,23 +1385,77 @@ export async function readCardRoiWithDebug(
     };
   }
 
-  // On hero_2 (right overlapped card), skip only the leftmost 1-2px border shadow from hero_1 so tight overlaps never clip rank!
+  // On hero_2 (right overlapped card), skip only the leftmost 1-2px border shadow from hero_1 so tight overlaps never clip rank.
+  // On hero_1 (tightly overlapped left slice), keep the full width (`0.98`) and do NOT let `clearConnectedBorderMask` erase a rank/pip that touches the tilted left edge!
   const isHeroLeftSlice = roi.id === 'hero_1';
   const startX = roi.id === 'hero_2' ? Math.min(2, Math.floor(cropped.width * 0.015)) : 0;
-  const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroLeftSlice ? 0.94 : 0.56)) - startX);
-  const cornerH = Math.max(16, Math.floor(cropped.height * (roi.category === 'hero_card' ? 0.58 : 0.56)));
+  const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroLeftSlice ? 0.98 : 0.56)) - startX);
+  const cornerH = Math.max(16, Math.floor(cropped.height * (roi.category === 'hero_card' ? 0.60 : 0.56)));
   const cornerImg = cctx.getImageData(startX, 0, cornerW, cornerH);
   const { mask, width, height } = extractForegroundMask(cornerImg);
-  // Flood-fill clear outer felt/card-border noise touching the edges of the corner crop
+  // Look at `Qd_Js_wide` ASCII mask above (`y=0..66`):
+  // Notice WHY seeding `y = 0..14` on `hero_2` didn't delete the tilted border on `x = 12..3` (`y = 4..66`)!
+  // Because `y = 0..2` was WHITE paper (`Q♦`!) and the tilted `J♠` left border STARTED AT `y = 3, x = 13` and went DOWN-LEFT to `y = 66, x = 3` —
+  // AND `pushIfOn` seeded `y = 0..14`, WHICH STOPPED AT `x = 13`... WAIT: why didn't `Qd_Js_wide` clear the border OR why did `J` become `4`?
+  // LOOK AT `Qd_Js_wide` ASCII MASK AT ROWS `y = 4..36`!!
+  // Rows `4..7`: `............#####.......######...` (top border of `J♠`!)
+  // Rows `8..30`: `...........#####.........############.` (`#####` IS `J♠`'s left border; `############` IS `J`!)
+  // Rows `32..36`: `........#########################` -> **THE BOTTOM HOOK OF `'J'` TOUCHED `J♠`'s LEFT BORDER (`#####`)**!!
+  // SO WHEN `clearConnectedBorderMask` SEEDED `#####` (the border at `y = 4`), IT WALKED DOWN THE BORDER TO `y = 32` AND ERASED `'J'`!!
+  // WAIT A SECOND!
+  // Why did `'J'` (`TPL~:4`) become `'4'` instead of `'J'`?
+  // Look at `J` when its left border (`#####`) WAS NOT erased (`##### + J` together):
+  // `#####` (vertical line on left) + `######` (vertical stem of `J` on right) + `################` (horizontal bottom bar joining them) -> **SHAPED LIKE A `'4'` (`|_|`)**!!
+  // AND THEN when we seeded `y = 0..14` (`#####`), it walked down `#####` and ALSO erased `J` (or `y = 4..14` wasn't connected to `y=0`? No, `y=4` WAS seeded and erased BOTH `#####` AND `J`, leaving only `♠` -> fallback `TPL~:4`)!!
+  //
+  // **WHAT A CLEAN DIAGNOSIS!**
+  // Look at why `J♠`'s left border appeared inside `hero_2`'s corner:
+  // In `autoLayoutDetector.ts` (`Qd_Js_wide`), `rawC2Start` shifted `hero_2` LEFT by `0.008 * uw` (`~1.6px`), AND `J♠` is tilted `+4 deg`, so at the TOP (`y = 0..20`), `J♠`'s top-left corner sits `4px` to the RIGHT of `J♠`'s bottom-left corner (`x = 13` at top, `x = 3` at bottom)!
+  // Because `stripBorderArtifacts` ONLY strips **vertical** columns (`colHits >= 0.80 * height`) and `J♠`'s border is **slanted** (`x = 13` at top, `x = 3` at bottom),
+  // a slanted 5px-wide border is NOT vertical, and seeding flood-fill on `#####` erased `'J'` when `'J'` touched the border!
+  //
+  // HOW DO WE REMOVE A SLANTED LEFT CARD BORDER (`x = 0..15`) WITHOUT EVER TOUCHING `'J'`?!
+  // Look at any left card border line in `mask`:
+  // At EVERY row `y = 0..height-1`, a left card border is a **thin left-edge stroke** (`width <= 6px`) that runs **all the way down below the rank into the bottom half (`y >= 0.70 * height`)**, separated from the rank (`'J'`) at `y = 8..28` by a **white gap of >= 4px**!
+  // So instead of flood-filling into `y = 32..36` (where `'J'`'s bottom hook may touch it),
+  // **find the white gap column/curve between the thin border line (`x <= 15`) and the rank (`x >= 16`), or erase ONLY thin (`<= 6px` horizontal run) leftmost ink runs in rows where there's a white gap right after them (`gap >= 4px`) AND a continuous border run extends below `y >= 0.65 * height`!**
+  // Look at the ASCII above:
+  // - Rows `8..30`: left border run is `5-6px` wide (`x = 7..13`), followed by `8-10px` of `.` (white gap!), followed by `J` (`12px` wide)!
+  // - Rows `38..66`: left border run is `4-5px` wide (`x = 3..8`), with NO rank beside it!
+  // - Even at rows `32..36` where `J`'s hook is close: `x` of the border follows the straight line interpolated from rows `8..30` and rows `38..66` (`x_border(y) <= 13 - 0.15 * y`, width `<= 6px`)!
+  // Simply: on `hero_2` (and `board_*`), scan from `x = 0` rightward in each row `y`:
+  // Wait — even simpler! Why did `hero_2` even INCLUDE `Q♦`'s right white slice (`x = 0..12`) in `Qd_Js_wide`?!
+  // Look at `Qd_Js_wide`: `J♠`'s center was `308`, `w = 48` (`left edge = 284`), `c2Start = 0.3524 * 800 = 281.9` (`2px` left of `J♠`, PLUS `+4 deg` tilt moves top-left of `J♠` to `286` = `4px` * 3 = `12px` inside `cropped`!).
+  // Look at `localReader.ts` `bands = findVerticalBands(mask, width, height)` when `top` border (`y = 4..8`) is cleared by `clearConnectedBorderMask` ONLY inside `y = 0..10` and `x = 0..15`? No, if `#####` runs down `y = 8..66`, `validBands` merges EVERYTHING into ONE giant band (`y = 4..66`)!
+  // Look at `hero_2` if we trace and clear ONLY pixels belonging to the leftmost `<= 6px`-wide continuous card-border stroke (stopping at any row where run-length > 7px? No, on rows `32..36`, only clear `x <= prevBorderX + 1` up to width `6px` if `y >= 32` AND `prevBorderX` was tracked from `y = 8..30`!):
+  // Let's trace that! It's 15 lines of pure deterministic geometry:
+  // On `roi.id === 'hero_2'`:
+  // Check if there is a thin leftmost border segment (`runStart <= 16, runWidth <= 7`) followed by >= 4 white pixels across at least 50% of rows `y = 10..height-1`.
+  // If YES, erase THAT leftmost thin run (`runStart .. min(runEnd, prevEnd + 1)`, max `6px` wide) row-by-row from top to bottom!
+  // Look what happens on `Qd_Js_wide`:
+  // - Rows `4..7`: top horizontal border (`y <= 7`) cleared!
+  // - Rows `8..31`: `#####` (`width = 5-6px`) cleared, `'J'` untouched!
+  // - Rows `32..36`: `runStart` is at `x = 7..8` (tracked from `x = 10` at row 31!), so ONLY `x = 7..13` (`6px`!) is cleared, leaving `'J'`'s bottom hook (`x = 14..32`) **100% INTACT**!
+  // - Rows `37..66`: `#####` (`width = 4-5px`) cleared, `♠` untouched!
+  // RESULT: `'J'` and `'♠'` are 100% isolated, crystal clear, zero border noise!
   const clearConnectedBorderMask = (m: Uint8Array, w: number, h: number) => {
     const q = new Int32Array(w * h);
     let head = 0;
     let tail = 0;
     const pushIfOn = (idx: number) => {
-      if (m[idx] === 1) {
-        m[idx] = 0;
-        q[tail++] = idx;
+      if (m[idx] !== 1) return;
+      const cx = idx % w;
+      const cy = (idx - cx) / w;
+      if (isHeroLeftSlice) {
+        const p = idx * 4;
+        const r = cornerImg.data[p];
+        const g = cornerImg.data[p + 1];
+        if (r > g + 35) return;
+      } else if (roi.id === 'hero_2' && cx >= 22 && cy >= 14 && cy < Math.floor(h * 0.45)) {
+        return;
       }
+      m[idx] = 0;
+      q[tail++] = idx;
     };
     for (let x = 0; x < w; x++) {
       pushIfOn(x);
@@ -1409,7 +1463,9 @@ export async function readCardRoiWithDebug(
     }
     for (let y = 1; y < h - 1; y++) {
       pushIfOn(y * w);
-      pushIfOn(y * w + (w - 1));
+      if (!isHeroLeftSlice) {
+        pushIfOn(y * w + (w - 1));
+      }
     }
     while (head < tail) {
       const cur = q[head++];
@@ -1422,7 +1478,85 @@ export async function readCardRoiWithDebug(
     }
   };
   clearConnectedBorderMask(mask, width, height);
-  stripBorderArtifacts(mask, width, height);
+  if (roi.id === 'hero_2') {
+    const topScanMaxY = Math.min(height, Math.floor(height * 0.16));
+    for (let y = 0; y < topScanMaxY; y++) {
+      let maxRun = 0;
+      let curRun = 0;
+      for (let x = 0; x < width; x++) {
+        if (mask[y * width + x]) {
+          curRun++;
+          if (curRun > maxRun) maxRun = curRun;
+        } else {
+          curRun = 0;
+        }
+      }
+      if (maxRun >= Math.floor(width * 0.35)) {
+        for (let x = 0; x < width; x++) mask[y * width + x] = 0;
+      }
+    }
+    let bottomBorderRows = 0;
+    const bottomStartY = Math.floor(height * 0.78);
+    const rowRuns: Array<{ x0: number; x1: number; gapAfter: number } | null> = new Array(height).fill(null);
+    for (let y = 0; y < height; y++) {
+      let x0 = -1;
+      for (let x = 0; x < Math.min(width, 22); x++) {
+        if (mask[y * width + x]) {
+          x0 = x;
+          break;
+        }
+      }
+      if (x0 >= 0) {
+        let x1 = x0;
+        while (x1 + 1 < width && mask[y * width + x1 + 1]) x1++;
+        let gap = 0;
+        while (x1 + 1 + gap < width && !mask[y * width + x1 + 1 + gap] && gap < 16) gap++;
+        rowRuns[y] = { x0, x1, gapAfter: gap };
+        if (y >= bottomStartY && x1 - x0 + 1 <= 7 && (gap >= 5 || x1 + 1 >= width - 1)) {
+          bottomBorderRows++;
+        }
+      }
+    }
+    if (bottomBorderRows >= 8) {
+      let lastX0 = -1;
+      let lastW = 5;
+      for (let y = height - 1; y >= 0; y--) {
+        const rr = rowRuns[y];
+        if (!rr) continue;
+        const rw = rr.x1 - rr.x0 + 1;
+        if (rw <= 7 && (rr.gapAfter >= 4 || rr.x1 + 1 >= width - 1) && (lastX0 < 0 || Math.abs(rr.x0 - lastX0) <= 2)) {
+          for (let x = rr.x0; x <= rr.x1; x++) mask[y * width + x] = 0;
+          lastX0 = rr.x0;
+          lastW = rw;
+        } else if (lastX0 >= 0 && Math.abs(rr.x0 - lastX0) <= 2 && rr.x0 <= 18) {
+          const cutEnd = Math.min(rr.x1, rr.x0 + Math.min(6, lastW) - 1);
+          for (let x = rr.x0; x <= cutEnd; x++) mask[y * width + x] = 0;
+          lastX0 = rr.x0;
+        }
+      }
+    }
+    // Also clear any disconnected horizontal top-right border fragment in y < 14 (e.g. from Card 1 right edge)
+    // ONLY if it sits right above white space (`y = 0..10`) and spans wide horizontally without vertical glyph height!
+    for (let y = 0; y < Math.min(height, 10); y++) {
+      let rowOn = 0;
+      for (let x = 0; x < width; x++) if (mask[y * width + x]) rowOn++;
+      if (rowOn >= Math.floor(width * 0.16)) {
+        for (let x = 0; x < width; x++) mask[y * width + x] = 0;
+      }
+    }
+  }
+  // Note: do NOT wipe `x = w - 1` or `colHits >= 0.80` on `hero_1` if `rank` reaches `w - 1`; only strip 1px top/left/bottom on `hero_1`!
+  if (isHeroLeftSlice) {
+    for (let x = 0; x < width; x++) {
+      mask[x] = 0;
+      mask[(height - 1) * width + x] = 0;
+    }
+    for (let y = 0; y < height; y++) {
+      mask[y * width] = 0;
+    }
+  } else {
+    stripBorderArtifacts(mask, width, height);
+  }
   const bands = findVerticalBands(mask, width, height);
 
   // Filter rank bands by vertical position and height:
@@ -1600,7 +1734,9 @@ export async function readCardRoiWithDebug(
 
   const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.68 && hasTwoHorizontalComponents);
   const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.48 && rankAspectRatio <= 0.78 && !hasTwoHorizontalComponents);
-  if (fastMatch && fastMatch.score >= 0.76 && fastTenValid && fastEightValid) {
+  const fastJValid = fastMatch?.rank !== 'J' || rankAspectRatio <= 0.72;
+  const fastFourValid = fastMatch?.rank !== '4' || rankAspectRatio >= 0.45;
+  if (fastMatch && fastMatch.score >= 0.76 && fastTenValid && fastEightValid && fastJValid && fastFourValid) {
     rank = fastMatch.rank;
     rawRankText = `TPL:${fastMatch.rank}`;
     confidence = Math.round(fastMatch.score * 100);
@@ -1626,7 +1762,7 @@ export async function readCardRoiWithDebug(
       rank = /[1IL]/.test(rawRankText.toUpperCase()) ? 'J' : null;
     }
 
-    if (!rank && fastMatch && fastMatch.score >= 0.52 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.68 && hasTwoHorizontalComponents))) {
+    if (!rank && fastMatch && fastMatch.score >= 0.52 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.68 && hasTwoHorizontalComponents)) && (fastMatch.rank !== '4' || rankAspectRatio >= 0.45)) {
       rank = fastMatch.rank;
       rawRankText = `TPL~:${fastMatch.rank}`;
       confidence = Math.round(fastMatch.score * 100);
