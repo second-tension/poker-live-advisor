@@ -233,7 +233,7 @@ function findCardComponentsInZone(
   ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, dw, dh);
   const data = ctx.getImageData(0, 0, dw, dh).data;
 
-  // Mask pixels belonging to card faces (bright white/cream or crisp colored card surfaces)
+  // Mask pixels belonging to card faces (bright white/cream surfaces, >= 165 handles slight WebRTC compression/dimming)
   const mask = new Uint8Array(dw * dh);
   for (let i = 0; i < dw * dh; i++) {
     const p = i * 4;
@@ -241,7 +241,7 @@ function findCardComponentsInZone(
     const g = data[p + 1];
     const b = data[p + 2];
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if (lum > 180) mask[i] = 1;
+    if (lum > 165) mask[i] = 1;
   }
 
   const visited = new Uint8Array(dw * dh);
@@ -559,70 +559,60 @@ export function autoAdaptRoisToFrame(
     });
   }
 
-    // 1. Auto-locate Hero hole cards in bottom-center/left-of-center of felt (handles overlapped left card)
-    const heroZone = {
-      x: feltX + feltW * 0.18,
-      y: feltY + feltH * 0.58,
-      w: feltW * 0.44,
-      h: feltH * 0.44,
-    };
-      const heroRects = findCardComponentsInZone(canvas, heroZone).filter(
-        (rc) => rc.h >= feltH * 0.12 && rc.w >= feltW * 0.025 && rc.w <= feltW * 0.35,
-      );
-      let detectedHeroCards = 0;
+  const pxAspect = canvas.width > 0 && canvas.height > 0 ? canvas.width / canvas.height : 16 / 9;
 
-      if (heroRects.length >= 2) {
-        const sorted = [...heroRects].sort((a, b) => a.x0 - b.x0);
-        let c1 = sorted[0];
-        let c2 = sorted[1];
-        let bestScore = Number.POSITIVE_INFINITY;
-        for (let i = 0; i < sorted.length - 1; i++) {
-          const a = sorted[i];
-          const b = sorted[i + 1];
-          const gap = Math.abs(b.x0 - a.x1);
-          const yDiff = Math.abs(b.y0 - a.y0);
-          const score = gap + yDiff * 2;
-          if (score < bestScore) {
-            bestScore = score;
-            c1 = a;
-            c2 = b;
-          }
-        }
-        detectedHeroCards = 2;
-        setRoi('hero_1', {
-          x: c1.x0,
-          y: c1.y0,
-          w: Math.max(0.028, c1.w),
-          h: Math.max(0.06, c1.h),
-        });
-        setRoi('hero_2', {
-          x: c2.x0 + c2.w * 0.02,
-          y: c2.y0,
-          w: Math.max(0.035, c2.w * 0.96),
-          h: Math.max(0.06, c2.h),
-        });
-      } else if (heroRects.length === 1) {
-        const merged = heroRects[0];
-        if (merged.w > merged.h * 0.65) {
-          detectedHeroCards = 2;
-          // On PokerStars, Hero Card 2 overlaps Card 1 starting around 36%..52% of the merged 2-card width.
-          // Look ONLY in [0.34..0.55] for a tall thin shadow seam so Card 1's rank/pip at [0.10..0.32] is NEVER mistaken for the seam!
-          const splitFrac = findHeroCardSeam(canvas, merged) ?? 0.42;
-          const c2Start = merged.x0 + merged.w * Math.min(0.55, splitFrac + 0.015);
-          setRoi('hero_1', {
-            x: merged.x0,
-            y: merged.y0,
-            w: Math.max(0.028, merged.w * (splitFrac - 0.01)),
-            h: merged.h,
-          });
-          setRoi('hero_2', {
-            x: c2Start,
-            y: merged.y0,
-            w: Math.max(0.036, merged.x1 - c2Start),
-            h: merged.h,
-          });
-        }
-      }
+  const heroZone = {
+    x: feltX + feltW * 0.18,
+    y: feltY + feltH * 0.58,
+    w: feltW * 0.42,
+    h: feltH * 0.36,
+  };
+  const rawHeroRects = findCardComponentsInZone(canvas, heroZone).filter(
+    (rc) => rc.h >= feltH * 0.12 && rc.w >= feltW * 0.020 && rc.w <= feltW * 0.35,
+  );
+  // Group hero blobs whose combined bounding box fits within the Hero 2-card cluster
+  // and split deterministically using true pixel dimensions!
+  let detectedHeroCards = 0;
+  if (rawHeroRects.length >= 1) {
+    const largest = [...rawHeroRects].sort((a, b) => b.area - a.area)[0];
+    const cluster = rawHeroRects.filter(
+      (rc) =>
+        Math.abs(rc.y0 - largest.y0) <= largest.h * 0.45 &&
+        rc.x0 >= largest.x0 - (largest.h * 1.2) / pxAspect &&
+        rc.x1 <= largest.x1 + (largest.h * 1.2) / pxAspect,
+    );
+    const ux0 = Math.min(...cluster.map((c) => c.x0));
+    const uy0 = Math.min(...cluster.map((c) => c.y0));
+    const ux1 = Math.max(...cluster.map((c) => c.x1));
+    const uy1 = Math.max(...cluster.map((c) => c.y1));
+    const uw = ux1 - ux0;
+    const uh = uy1 - uy0;
+    const uwPx = uw * pxAspect; // normalized in Y-units so uwPx / uh == true pixel width / height!
+
+    if (uwPx > uh * 0.72) {
+      detectedHeroCards = 2;
+      const mergedBox: PixelRect = { x0: ux0, y0: uy0, x1: ux1, y1: uy1, w: uw, h: uh, area: largest.area };
+      // Expected left edge of Card 2 from true card aspect ratio (`cardPxW ≈ 0.70 * cardPxH`)
+      const geomFrac = Math.max(0.32, Math.min(0.55, (uwPx - uh * 0.70) / Math.max(0.001, uwPx)));
+      const seamFrac = findHeroCardSeam(canvas, mergedBox);
+      const splitFrac =
+        seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.14 ? seamFrac : geomFrac;
+      const c2Start = ux0 + uw * Math.min(0.56, splitFrac + 0.015);
+
+      setRoi('hero_1', {
+        x: ux0,
+        y: uy0,
+        w: Math.max(0.026, uw * (splitFrac - 0.008)),
+        h: uh,
+      });
+      setRoi('hero_2', {
+        x: c2Start,
+        y: uy0,
+        w: Math.max(0.036, ux1 - c2Start),
+        h: uh,
+      });
+    }
+  }
 
   const boardZone = {
     x: feltX + feltW * 0.18,
@@ -635,9 +625,10 @@ export function autoAdaptRoisToFrame(
   );
   const expandedBoardRects: PixelRect[] = [];
   for (const rc of rawBoardRects) {
-    const approxCardW = rc.h * 0.68;
+    const rcWPx = rc.w * pxAspect;
+    const approxCardW = (rc.h * 0.70) / pxAspect;
     const estCards = Math.round(rc.w / Math.max(0.02, approxCardW));
-    if (estCards >= 2 && estCards <= 5 && rc.w > rc.h * 1.15) {
+    if (estCards >= 2 && estCards <= 5 && rcWPx > rc.h * 1.15) {
       const sliceW = rc.w / estCards;
       for (let k = 0; k < estCards; k++) {
         expandedBoardRects.push({
@@ -650,7 +641,7 @@ export function autoAdaptRoisToFrame(
           area: rc.area / estCards,
         });
       }
-    } else if (rc.h > rc.w * 0.85) {
+    } else if (rc.h > rcWPx * 0.85) {
       expandedBoardRects.push(rc);
     }
   }
@@ -686,13 +677,12 @@ export function autoAdaptRoisToFrame(
       }
     }
 
-    // Anchor Pot ROI cleanly ABOVE the detected Board cards (never overlapping the board card faces!)
-    const potH = Math.min(feltH * 0.11, Math.max(feltH * 0.075, avgH * 0.36));
-    const potTop = Math.max(feltY + feltH * 0.12, avgY - potH - feltH * 0.025);
+    const potH = Math.min(feltH * 0.12, Math.max(feltH * 0.08, avgH * 0.42));
+    const potTop = Math.max(feltY + feltH * 0.13, avgY - potH - feltH * 0.015);
     setRoi('pot', {
-      x: boardRects[0].x0 + stepX * 0.75,
+      x: feltX + feltW * 0.36,
       y: potTop,
-      w: Math.max(feltW * 0.22, stepX * 2.5),
+      w: feltW * 0.28,
       h: potH,
     });
   } else {

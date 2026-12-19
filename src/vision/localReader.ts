@@ -838,11 +838,16 @@ export async function readCardRoiWithDebug(
   }
 
   // If a card is tilted/overlapped at the bottom (like Hero Carta 1 `6` tilted -10 deg under `A` or `K`),
-  // crop top-left index safely and reject `T` unless width is genuinely wide (`rankAspectRatio >= 0.78`)
-  // and `fastMatch` actually scored `T` or Tesseract saw `10`.
-  const isHeroHalfCard = roi.category === 'hero_card';
-  const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroHalfCard ? 0.72 : 0.56)));
-  const cornerH = Math.max(16, Math.floor(cropped.height * (isHeroHalfCard ? 0.58 : 0.56)));
+  // crop top-left index safely and detect rank + pip cleanly.
+  // IMPORTANT: On `hero_1` (the narrow left slice of overlapped Hero cards, e.g. `K♥` or `A♦`),
+  // `hero_1` width is ALREADY ~38-44% of one full card width! Taking `0.72` of that slice is ok,
+  // EXCEPT if `hero_1` got sliced slightly wide (`w > 0.055`), `0.72` can reach the neighbor card!
+  // Conversely, if `hero_1` is narrow (`w <= 0.045`), `0.72` can chop the right side of wide `K` or `Q` or `10`!
+  // So for `hero_1`, use `0.90` of `cropped.width` (since `hero_1` ROI is ALREADY clipped at the seam before Card 2!),
+  // and for `hero_2` (which IS a full-width card!), use `0.56` of `cropped.width` just like board cards!
+  const isHeroLeftSlice = roi.id === 'hero_1';
+  const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroLeftSlice ? 0.90 : 0.56)));
+  const cornerH = Math.max(16, Math.floor(cropped.height * (roi.category === 'hero_card' ? 0.58 : 0.56)));
   const cornerImg = cctx.getImageData(0, 0, cornerW, cornerH);
   const { mask, width, height } = extractForegroundMask(cornerImg);
   stripBorderArtifacts(mask, width, height);
