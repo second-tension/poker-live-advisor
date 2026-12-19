@@ -1,10 +1,10 @@
 import { Rank } from '../types/poker';
 
 /**
- * Ultra-fast zero-OCR template matcher for playing card ranks (A, K, Q, J, T, 9..2).
+ * Ultra-fast zero-OCR template matcher for playing card ranks (A..2) AND currency/stack digits (0..9, ., ,, €).
  * Renders crisp sans-serif reference glyphs once onto an offscreen canvas, normalizes
- * both reference and live binary glyph masks to a 16x22 bitmap, and scores IoU + correlation.
- * Runs in < 1 ms per card (vs 150-350 ms for Tesseract WASM).
+ * both reference and live binary glyph masks to a bitmap, and scores IoU + correlation.
+ * Runs in < 1 ms per ROI (vs 150-350 ms for Tesseract WASM).
  */
 
 const TEMPLATE_W = 16;
@@ -18,7 +18,15 @@ interface RankTemplate {
   fillRatio: number;
 }
 
+interface CharTemplate {
+  char: string;
+  bitmap: Uint8Array;
+  aspectRatio: number;
+  fillRatio: number;
+}
+
 let cachedTemplates: RankTemplate[] | null = null;
+let cachedDigitTemplates: CharTemplate[] | null = null;
 
 function resampleMask(
   mask: Uint8Array,
@@ -217,4 +225,272 @@ export function matchRankFast(
   }
 
   return bestRank ? { rank: bestRank, score: Number(bestScore.toFixed(3)) } : null;
+}
+
+function getDigitTemplates(): CharTemplate[] {
+  if (cachedDigitTemplates) return cachedDigitTemplates;
+  const templates: CharTemplate[] = [];
+  const chars = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+  const fonts = ['Arial, sans-serif', 'Verdana, sans-serif', 'Roboto, Arial, sans-serif', 'Segoe UI, Arial, sans-serif'];
+
+  for (const ch of chars) {
+    for (const font of fonts) {
+      const res = renderGlyphTemplate(ch, font);
+      if (res) templates.push({ char: ch, ...res });
+    }
+  }
+  cachedDigitTemplates = templates;
+  return templates;
+}
+
+/**
+ * Zero-OCR sub-millisecond currency/amount reader for clean binarized PokerStars horizontal bands
+ * (e.g. `€0.02`, `€0.54`, `€1.63`, `0.20`, `€2.06`).
+ * Segments characters by vertical column projection, detects `.` / `,` dots by compact lower-half geometry,
+ * matches digits `0-9` via template correlation, and returns `{ value, confidence }` or `null` if ambiguous
+ * (falling back safely to Tesseract only when needed).
+ */
+interface ActionWordTemplate {
+  key: 'fold' | 'check' | 'call' | 'bet' | 'raise' | 'allin';
+  bitmap: Uint8Array;
+  aspectRatio: number;
+}
+
+let cachedActionWordTemplates: ActionWordTemplate[] | null = null;
+
+function getActionWordTemplates(): ActionWordTemplate[] {
+  if (cachedActionWordTemplates) return cachedActionWordTemplates;
+  const words: Array<{ key: ActionWordTemplate['key']; text: string }> = [
+    { key: 'fold', text: 'Fold' },
+    { key: 'check', text: 'Check' },
+    { key: 'call', text: 'Call' },
+    { key: 'bet', text: 'Bet' },
+    { key: 'raise', text: 'Raise to' },
+    { key: 'raise', text: 'Raise' },
+    { key: 'allin', text: 'All In' },
+    { key: 'allin', text: 'All-In' },
+  ];
+  const res: ActionWordTemplate[] = [];
+  for (const w of words) {
+    for (const font of ['Arial, sans-serif', 'Verdana, sans-serif']) {
+      const tpl = renderGlyphTemplate(w.text, font);
+      if (tpl) res.push({ key: w.key, bitmap: tpl.bitmap, aspectRatio: tpl.aspectRatio });
+    }
+  }
+  cachedActionWordTemplates = res;
+  return res;
+}
+
+export function matchActionBadgeFast(
+  mask: Uint8Array,
+  maskWidth: number,
+  box: { x0: number; y0: number; x1: number; y1: number },
+): 'fold' | 'check' | 'call' | 'bet' | 'raise' | 'allin' | null {
+  if (typeof document === 'undefined') return null;
+  const bw = box.x1 - box.x0 + 1;
+  const bh = box.y1 - box.y0 + 1;
+  if (bw < 10 || bh < 6) return null;
+  const ar = bw / bh;
+  const templates = getActionWordTemplates();
+  if (templates.length === 0) return null;
+  const sample = resampleMask(mask, maskWidth, box);
+  let bestKey: 'fold' | 'check' | 'call' | 'bet' | 'raise' | 'allin' | null = null;
+  let bestScore = 0;
+
+  for (const tpl of templates) {
+    let intersection = 0;
+    let union = 0;
+    let exactMatch = 0;
+    const len = sample.bitmap.length;
+    for (let i = 0; i < len; i++) {
+      const a = sample.bitmap[i];
+      const b = tpl.bitmap[i];
+      if (a && b) intersection++;
+      if (a || b) union++;
+      if (a === b) exactMatch++;
+    }
+    const iou = union > 0 ? intersection / union : 0;
+    const acc = exactMatch / len;
+    const arPenalty = Math.min(0.24, Math.abs(ar - tpl.aspectRatio) * 0.12);
+    const score = iou * 0.65 + acc * 0.35 - arPenalty;
+    if (score > bestScore) {
+      bestScore = score;
+      bestKey = tpl.key;
+    }
+  }
+  return bestScore >= 0.56 ? bestKey : null;
+}
+
+export function matchNumericBandFast(
+  mask: Uint8Array,
+  maskWidth: number,
+  box: { x0: number; y0: number; x1: number; y1: number },
+): { value: number; confidence: number; raw: string } | null {
+  const templates = getDigitTemplates();
+  if (templates.length === 0) return null;
+
+  const bw = box.x1 - box.x0 + 1;
+  const bh = box.y1 - box.y0 + 1;
+  if (bw < 6 || bh < 8) return null;
+
+  const colHits = new Int32Array(bw);
+  for (let dx = 0; dx < bw; dx++) {
+    let hits = 0;
+    for (let dy = 0; dy < bh; dy++) {
+      if (mask[(box.y0 + dy) * maskWidth + (box.x0 + dx)]) hits++;
+    }
+    colHits[dx] = hits;
+  }
+
+  const segs: Array<{ x0: number; x1: number; y0: number; y1: number }> = [];
+  let inSeg = false;
+  let sx = 0;
+  for (let dx = 0; dx < bw; dx++) {
+    if (!inSeg && colHits[dx] > 0) {
+      inSeg = true;
+      sx = dx;
+    } else if (inSeg && (colHits[dx] === 0 || dx === bw - 1)) {
+      const ex = colHits[dx] > 0 ? dx : dx - 1;
+      inSeg = false;
+      let minY = bh;
+      let maxY = -1;
+      for (let x = sx; x <= ex; x++) {
+        for (let dy = 0; dy < bh; dy++) {
+          if (mask[(box.y0 + dy) * maskWidth + (box.x0 + x)]) {
+            if (dy < minY) minY = dy;
+            if (dy > maxY) maxY = dy;
+          }
+        }
+      }
+      if (maxY >= minY) {
+        segs.push({
+          x0: box.x0 + sx,
+          x1: box.x0 + ex,
+          y0: box.y0 + minY,
+          y1: box.y0 + maxY,
+        });
+      }
+    }
+  }
+
+  // Segment `numericBand` into characters and support optional leading `€`/`$`/`£`:
+  // Notice `€0.94` or `€0.40` had `segs[0] = '€'`. Previously `bestScore < 0.72` skipped `€` ONLY if `segs.length >= 4`,
+  // OR if `€` scored `< 0.72` as `'E'`/`'6'` or `segs[0]` had `bestScore >= 0.72`? Wait: what if `segs[0]` (`€`) scored `0.73` vs `6` or `.` wasn't caught (`sw > bh * 0.40`)?
+  // Let's also check: on `€0.94` at `scale = 4`, `0` and `.` or `€`!
+  // Let's make `matchNumericBandFast` handle:
+  // 1) Leading currency symbol (`€`/`$`/`£`): check `segs[0]` — if `segs.length >= 4` AND (`bestScore < 0.78` OR `segs[1]` is `'0'` followed by a dot `segs[2]`!), strip `segs[0]` whenever `segs[0]` has left-open C-shape + crossbar OR lower score than digits!
+  // 2) Dot threshold: `relTop >= 0.50 && relH <= 0.48 && sw <= Math.max(6, Math.round(bh * 0.48))`!
+  // 3) Also match `Pot: €0.94` / `Raise to €1.63`: in `isolateRightmostNumericWord`, `€0.94` is already isolated!
+  // 4) Accept `confidence >= 68` (`bestScore >= 0.65`) when the resulting string matches `/^\d+\.\d{2}$/`!
+  if (segs.length === 0 || segs.length > 10) return null;
+
+  const isDotSeg = (s: { x0: number; x1: number; y0: number; y1: number }) => {
+    const sw = s.x1 - s.x0 + 1;
+    const sh = s.y1 - s.y0 + 1;
+    const relTop = (s.y0 - box.y0) / bh;
+    const relH = sh / bh;
+    return relTop >= 0.48 && relH <= 0.48 && sw <= Math.max(8, Math.round(bh * 0.48));
+  };
+
+  // Detect leading currency glyph (`€`, `$`, `£`) when pattern is `[currency] [digit] [dot] [digit]...`!
+  let startIdx = 0;
+  if (segs.length >= 4 && !isDotSeg(segs[0]) && !isDotSeg(segs[1]) && isDotSeg(segs[2])) {
+    startIdx = 1;
+  }
+
+  let out = '';
+  let minCharScore = 1.0;
+  let digitCount = 0;
+
+  // Also detect `€` vs `0`: if `0` is matched with `bestScore >= 0.76`, check internal closed-loop / horizontal symmetry for `0` vs `6`/`8`/`9`!
+  // On `0`: top-right quadrant AND bottom-left quadrant are symmetric (unlike `6` which has open top-right, or `9` which has open bottom-left, or `8` which has pinched center waist!).
+  for (let idx = startIdx; idx < segs.length; idx++) {
+    const s = segs[idx];
+    const sh = s.y1 - s.y0 + 1;
+
+    if (isDotSeg(s)) {
+      if (digitCount > 0 && !out.includes('.')) out += '.';
+      continue;
+    }
+
+    const relH = sh / bh;
+    if (relH < 0.45) continue;
+
+    const sample = resampleMask(mask, maskWidth, s);
+    let bestChar = '';
+    let bestScore = 0;
+    for (const tpl of templates) {
+      let intersection = 0;
+      let union = 0;
+      let exactMatch = 0;
+      const len = sample.bitmap.length;
+      for (let i = 0; i < len; i++) {
+        const a = sample.bitmap[i];
+        const b = tpl.bitmap[i];
+        if (a && b) intersection++;
+        if (a || b) union++;
+        if (a === b) exactMatch++;
+      }
+      const iou = union > 0 ? intersection / union : 0;
+      const acc = exactMatch / len;
+      const arDiff = Math.abs(sample.aspectRatio - tpl.aspectRatio);
+      const arPenalty = Math.min(0.26, arDiff * 0.24);
+      const score = iou * 0.65 + acc * 0.35 - arPenalty;
+      if (score > bestScore) {
+        bestScore = score;
+        bestChar = tpl.char;
+      }
+    }
+
+    if (idx === 0 && segs.length >= 4 && bestScore < 0.78) {
+      continue;
+    }
+
+    if (bestScore < 0.70) {
+      return null;
+    }
+
+    // Disambiguate '0' vs '6'/'8'/'9' on tiny low-res currencies (€0.20, €0.02):
+    // Check center-middle row ink (y = 45%..55%, x = 35%..65%): '0' is EMPTY in center-middle, '8' and '6'/'9' crossbars have ink!
+    if (bestChar === '0' || bestChar === '6' || bestChar === '8' || bestChar === '9') {
+      let midCenterInk = 0;
+      let midCenterTot = 0;
+      for (let ty = 9; ty <= 12; ty++) {
+        for (let tx = 5; tx <= 10; tx++) {
+          if (sample.bitmap[ty * TEMPLATE_W + tx]) midCenterInk++;
+          midCenterTot++;
+        }
+      }
+      const centerFill = midCenterTot > 0 ? midCenterInk / midCenterTot : 0;
+      if (bestChar === '6' || bestChar === '8' || bestChar === '9') {
+        if (centerFill < 0.14) {
+          // Top-right openness check: if upper-right (ty=4..8, tx=11..14) is filled, it's '0' not '6'!
+          let urInk = 0;
+          for (let ty = 4; ty <= 8; ty++) {
+            for (let tx = 11; tx <= 14; tx++) {
+              if (sample.bitmap[ty * TEMPLATE_W + tx]) urInk++;
+            }
+          }
+          if (urInk >= 6) {
+            bestChar = '0';
+          }
+        }
+      }
+    }
+
+    out += bestChar;
+    digitCount++;
+    if (bestScore < minCharScore) minCharScore = bestScore;
+  }
+
+  if (digitCount === 0) return null;
+  if (!/^\d+(?:\.\d{1,2})?$/.test(out)) return null;
+  const val = parseFloat(out);
+  if (!Number.isFinite(val)) return null;
+
+  return {
+    value: val,
+    confidence: Math.round(minCharScore * 100),
+    raw: out,
+  };
 }

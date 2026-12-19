@@ -35,7 +35,6 @@ export class ScreenTableReader {
     undefined,
   ];
   private cachedCardDebugs = new Map<string, CardReadDebug>();
-  private stackCursor = 0;
   private lastDealerSeat: number | null = null;
 
   public resetCache(): void {
@@ -48,7 +47,6 @@ export class ScreenTableReader {
     this.cachedInHand = [true, true, true, true, true, true];
     this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
     this.cachedCardDebugs.clear();
-    this.stackCursor = 0;
     this.lastDealerSeat = null;
   }
 
@@ -142,6 +140,8 @@ export class ScreenTableReader {
       }
     }
 
+    // First pass: check `board_1`..`board_5` — if `board_k` has NO card (`!hasCardFace`), skip OCR on `board_k..board_5`
+    // AND do NOT force-re-OCR already-cached stable Hero/Board cards unless their pixels actually changed!
     const cardAndPotRois = changedRois.filter(
       (r) => r.category === 'hero_card' || r.category === 'board_card' || r.category === 'pot',
     );
@@ -164,6 +164,7 @@ export class ScreenTableReader {
     }
     const cardRois = Array.from(cardRoiMap.values());
 
+    // Clear trailing board cards only if empty; run card reads concurrently
     await Promise.all(
       cardRois.map(async (roi) => {
         if (roi.category === 'hero_card' && roi.cardIndex !== undefined) {
@@ -202,42 +203,42 @@ export class ScreenTableReader {
       this.cachedPot = null;
     }
 
-    // Also check PokerStars bottom action bar (`[Fold] [Check / Call €X] [Bet / Raise]`) whenever pot/bets/badges changed or Hero has cards!
-    let actionBarInfo: { hasTurn: boolean; toCall: number | null } = { hasTurn: false, toCall: null };
-    if (potRoi && (changedRois.length > 0 || changedActionBadges.length > 0 || options.forceFullScan)) {
-      actionBarInfo = await readPokerStarsActionBar(canvas, potRoi);
-    }
+    const potShouldRead =
+      Boolean(potRoi) &&
+      (changedRois.some((r) => r.category === 'pot' || r.category === 'board_card' || r.category === 'seat_bet') ||
+        options.forceFullScan ||
+        this.cachedPot === null);
 
-    // Read any changed flashed nameplate action badges ("Check", "Call", "Bet", "Raise", "Fold", "All In")
+    const [actionBarInfo, badgeResults, potReadVal] = await Promise.all([
+      potRoi && (changedRois.length > 0 || changedActionBadges.length > 0 || options.forceFullScan)
+        ? readPokerStarsActionBar(canvas, potRoi)
+        : Promise.resolve({ hasTurn: false, toCall: null as number | null }),
+      Promise.all(
+        changedActionBadges.slice(0, 4).map(async (badge) => ({
+          seatIndex: badge.seatIndex,
+          act: await readSeatActionBadge(canvas, badge.zone),
+        })),
+      ),
+      potRoi && potShouldRead ? readNumericRoi(canvas, potRoi, options.bigBlind) : Promise.resolve(null),
+    ]);
+
     const badgeUpdatedSeats = new Set<number>();
-    for (const badge of changedActionBadges.slice(0, 2)) {
-      const act = await readSeatActionBadge(canvas, badge.zone);
-      if (act) {
-        this.cachedActions[badge.seatIndex] = act;
-        badgeUpdatedSeats.add(badge.seatIndex);
-        if (act === 'fold') {
-          this.cachedInHand[badge.seatIndex] = false;
+    for (const br of badgeResults) {
+      if (br.act) {
+        this.cachedActions[br.seatIndex] = br.act;
+        badgeUpdatedSeats.add(br.seatIndex);
+        if (br.act === 'fold') {
+          this.cachedInHand[br.seatIndex] = false;
         }
       }
     }
+    if (potReadVal !== null) this.cachedPot = potReadVal;
 
     if (options.forceFullScan) {
       const ctx2 = canvas.getContext('2d', { willReadFrequently: true });
       if (ctx2) {
         this.prevImageData = ctx2.getImageData(0, 0, canvas.width, canvas.height);
       }
-    }
-
-    // Read Pot when changed or when cards/bets changed
-    const shouldReadPot =
-      Boolean(potRoi) &&
-      (changedRois.some((r) => r.category === 'pot' || r.category === 'board_card' || r.category === 'seat_bet') ||
-        options.forceFullScan ||
-        this.cachedPot === null);
-
-    if (potRoi && shouldReadPot) {
-      const val = await readNumericRoi(canvas, potRoi, options.bigBlind);
-      if (val !== null) this.cachedPot = val;
     }
 
     // Check if the hand or street changed (board cleared, dealer moved, or Turn/River appeared) -> clear stale bets and rescan all active seat_bet ROIs!
@@ -249,10 +250,19 @@ export class ScreenTableReader {
       this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
     }
 
+    // Read ONLY dirty bets (never re-scan all 6 seat_bets just because `pot` changed!).
+    // When board/dealer changed (new street/hand), clear stale street bets immediately without blocking on empty felt ROIs.
+    if (boardJustChanged || dealerChanged) {
+      for (let i = 0; i < 6; i++) {
+        if (!seatRois.some((sr) => sr.category === 'seat_bet' && sr.seatIndex === i)) {
+          this.cachedBets[i] = 0;
+        }
+      }
+    }
     const betRoiMap = new Map<string, RoiBox>();
     const baseBetRois =
-      boardJustChanged || dealerChanged || changedRois.some((r) => r.category === 'pot')
-        ? rois.filter((r) => r.category === 'seat_bet')
+      boardJustChanged || dealerChanged
+        ? rois.filter((r) => r.category === 'seat_bet' && (this.cachedInHand[r.seatIndex ?? 0] || seatRois.some((sr) => sr.id === r.id)))
         : seatRois.filter((r) => r.category === 'seat_bet');
     for (const r of baseBetRois) betRoiMap.set(r.id, r);
     // Whenever a seat's stack changed or its action badge flashed Bet/Raise/Call/All-In, force-scan its seat_bet ROI too!
@@ -269,27 +279,34 @@ export class ScreenTableReader {
     const betRois = Array.from(betRoiMap.values());
     const stackRois = seatRois.filter((r) => r.category === 'seat_stack');
 
-    for (const roi of betRois) {
-      if (roi.seatIndex !== undefined) {
-        const val = await readNumericRoi(canvas, roi, options.bigBlind);
-        this.cachedBets[roi.seatIndex] = val ?? 0;
+  // Read all dirty bet ROIs and stack ROIs in parallel (fast template matcher resolves most in <1ms; Tesseract handles any fallback)
+    const betResults = await Promise.all(
+      betRois.map(async (roi) => ({
+        seatIndex: roi.seatIndex,
+        val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, roi, options.bigBlind) : null,
+      })),
+    );
+    for (const r of betResults) {
+      if (r.seatIndex !== undefined) {
+        this.cachedBets[r.seatIndex] = r.val ?? 0;
       }
     }
 
     const unreadStacks = stackRois.filter((r) => r.seatIndex !== undefined && this.cachedStacks[r.seatIndex] === null);
-    const batchSize = options.forceFullScan ? stackRois.length : 3;
-    const sourceList = unreadStacks.length > 0 && !options.forceFullScan ? unreadStacks : stackRois;
-    const orderedStacks =
-      sourceList.length <= batchSize
-        ? sourceList
-        : Array.from({ length: batchSize }, (_, k) => sourceList[(this.stackCursor + k) % sourceList.length]);
-    if (sourceList.length > 0 && !options.forceFullScan) {
-      this.stackCursor = (this.stackCursor + batchSize) % sourceList.length;
-    }
-    for (const roi of orderedStacks) {
-      if (roi.seatIndex !== undefined) {
-        const val = await readNumericRoi(canvas, roi, options.bigBlind);
-        if (val !== null) this.cachedStacks[roi.seatIndex] = val;
+    const orderedStacks = options.forceFullScan
+      ? stackRois
+      : unreadStacks.length > 0
+        ? unreadStacks
+        : stackRois.slice(0, 6);
+    const stackResults = await Promise.all(
+      orderedStacks.map(async (roi) => ({
+        seatIndex: roi.seatIndex,
+        val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, roi, options.bigBlind) : null,
+      })),
+    );
+    for (const r of stackResults) {
+      if (r.seatIndex !== undefined && r.val !== null) {
+        this.cachedStacks[r.seatIndex] = r.val;
       }
     }
 

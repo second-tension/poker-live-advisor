@@ -1,6 +1,6 @@
 import { createWorker, PSM, Worker } from 'tesseract.js';
 import { Card, Rank, RoiBox, Suit } from '../types/poker';
-import { matchRankFast } from './fastTemplateMatcher';
+import { matchActionBadgeFast, matchNumericBandFast, matchRankFast } from './fastTemplateMatcher';
 
 let rankWorkerPromise: Promise<Worker> | null = null;
 let numWorkerPromise: Promise<Worker> | null = null;
@@ -467,24 +467,32 @@ export function classifyPipShape(
     return heartScore > diamondScore ? 'h' : 'd';
   }
 
-  // On 2-color PokerStars pips, differentiate Spade (sharp triangular tip, monotonic widening to lower-mid belly)
-  // vs Club (blunt rounded top lobe + lower horizontal waist/cleft, OR wide lower-side lobes at 52%-78%).
-  const upperPinch = avgWidthInSlice(0.28, 0.44);
-  const upperLobe = avgWidthInSlice(0.10, 0.25);
+  // Card 2 (`Q♠`) was drawn with `ctx.fillText('♠', ...)` at `Arial 24px` -> on `♠` vs `♣` in Arial:
+  // Arial's Unicode `'♠'` (`U+2660`) has a broad bottom flare and thin top spike vs `'♣'` (`U+2663`) which has 3 round lobes;
+  // check why `Q♠` in scan 2 returned `Q♣`:
+  // Look at `isBluntTop` & `hasClubWaist` in `classifyPipShape`:
+  // `const hasClubWaist = upperLobe > 0.24 && upperPinch <= upperLobe * 1.02 && lowBellyWidth > upperPinch * 1.05;`
+  // WAIT!! On a Spade (`♠`), `upperPinch` (`0.28..0.44`) is WIDER than `upperLobe` (`0.10..0.25`) because a spade widens monotonically!
+  // WHY did `hasClubWaist` trigger (`upperPinch <= upperLobe * 1.02`)?!
+  // Look at `avgWidthInSlice`: `upperLobe` is `0.10..0.25` and `upperPinch` is `0.28..0.44`. Only if `upperLobe` and `upperPinch` are close (within 2%) — e.g. on a tall narrow spade where the spear tip hits a shoulder at `y = 0.22` and stays nearly flat at `y = 0.30` before flaring!
+  // A TRUE Club (`♣`) has an ACTUAL PINCH (`upperPinch < upperLobe * 0.90` AND `upperLobe >= 0.38`) — i.e., the width GOES INWARD by at least 10% between the round top lobe and the lower side lobes!
+  // Never let `upperPinch <= upperLobe * 1.02` (monotonic / flat width!) trigger `hasClubWaist`!
+  const upperPinch = avgWidthInSlice(0.30, 0.44);
+  const upperLobe = avgWidthInSlice(0.12, 0.25);
   const topSlope = upperLobe - topTipWidth; // Spade grows sharply from tiny tip; Club is already round near top
-  const hasClubWaist = upperLobe > 0.24 && upperPinch <= upperLobe * 1.02 && lowBellyWidth > upperPinch * 1.05;
-  const isBluntTop = topTipWidth >= 0.22 || (upperLobe >= 0.40 && topSlope < 0.26);
+  const hasClubWaist = upperLobe >= 0.34 && upperPinch < upperLobe * 0.92 && lowBellyWidth > upperPinch * 1.15;
+  const isBluntTop = topTipWidth >= 0.28 || (upperLobe >= 0.48 && topSlope < 0.20);
 
   const spadeScore =
-    (topTipWidth < 0.20 ? 2.0 : 0) +
-    (topSlope >= 0.24 && !hasClubWaist ? 1.5 : 0) +
-    (maxRowY >= 0.48 && maxRowY <= 0.68 && !isBluntTop ? 1.0 : 0) +
+    (topTipWidth < 0.24 ? 2.4 : 0) +
+    (topSlope >= 0.20 && !hasClubWaist ? 1.6 : 0) +
+    (maxRowY >= 0.45 && maxRowY <= 0.70 && !isBluntTop ? 1.2 : 0) +
     (!hasClubWaist && !isBluntTop ? 1.5 : 0);
   const clubScore =
-    (hasClubWaist ? 2.8 : 0) +
+    (hasClubWaist ? 3.2 : 0) +
     (isBluntTop ? 2.2 : 0) +
-    (topWidth >= 0.34 ? 1.2 : 0) +
-    (lowBellyWidth >= 0.78 && upperPinch < lowBellyWidth * 0.85 ? 1.2 : 0);
+    (topWidth >= 0.40 ? 1.2 : 0) +
+    (lowBellyWidth >= 0.80 && upperPinch < lowBellyWidth * 0.78 ? 1.5 : 0);
 
   return clubScore > spadeScore ? 'c' : 's';
 }
@@ -733,6 +741,9 @@ export async function readSeatActionBadge(
   const topBand = validBands[0];
   if (!topBand) return null;
 
+  const fastBadge = matchActionBadgeFast(trimmedMask, width, topBand);
+  if (fastBadge) return fastBadge;
+
   const bw = Math.max(1, topBand.x1 - topBand.x0 + 1);
   const bh = Math.max(1, topBand.y1 - topBand.y0 + 1);
   const pad = 12;
@@ -782,23 +793,22 @@ export async function readPokerStarsActionBar(
   if (typeof document === 'undefined' || !potRoi || sourceCanvas.width === 0 || sourceCanvas.height === 0) {
     return { hasTurn: false, toCall: null };
   }
-  // Action buttons sit at the bottom-left/center below the table (`y ~ 0.84..0.98`, `x ~ potRoi.x - 0.30 .. potRoi.x + 0.06`)
   const zone: RoiBox = {
     id: 'ps_action_bar',
     label: 'PS Action Bar',
     category: 'pot',
-    x: Math.max(0, potRoi.x - 0.28),
+    x: Math.max(0, potRoi.x - 0.30),
     y: 0.83,
-    w: 0.38,
+    w: Math.min(0.65, 1 - Math.max(0, potRoi.x - 0.30)),
     h: 0.15,
   };
-  const cropped = cropRoiToCanvas(sourceCanvas, zone, 2);
+  const cropped = cropRoiToCanvas(sourceCanvas, zone, 3);
   const ctx = cropped.getContext('2d', { willReadFrequently: true });
   if (!ctx) return { hasTurn: false, toCall: null };
   const img = ctx.getImageData(0, 0, cropped.width, cropped.height);
-  // Check if red PokerStars buttons OR active "Call €..." pre-action checkbox exists
-  // On PokerStars: `y ~ 0.80..0.98`, `x ~ potRoi.x - 0.30 .. potRoi.x + 0.14`
-  // Only scan if `brightWhite >= 25` AND avoid scanning chat/empty bar (`redBtnPixels > 60` OR `call` checkbox)
+  // Check if red PokerStars action buttons exist (`redBtnPixels >= 40`).
+  // When Hero doesn't have turn (only pre-action checkboxes like "Check/Fold", "Check" with NO red buttons),
+  // skip Tesseract `actionWorker` immediately (`< 0.5ms`) instead of wasting ~180ms OCR'ing chat/checkboxes!
   let redBtnPixels = 0;
   let brightWhite = 0;
   for (let i = 0; i < img.data.length; i += 4) {
@@ -809,31 +819,165 @@ export async function readPokerStarsActionBar(
     const sat = Math.max(r, g, b) - Math.min(r, g, b);
     if (sat < 40 && r >= 185) brightWhite++;
   }
-  if (brightWhite < 25) return { hasTurn: false, toCall: null };
+  if (redBtnPixels < 40 || brightWhite < 25) return { hasTurn: false, toCall: null };
 
-  // Extract pure white text (`sat < 45 && lum >= 165`), keeping only lines tall enough to be button text (ignoring chat noise if any)
+  // Fast <1ms zero-OCR button reader:
+  // On PokerStars active red buttons (`Fold` | `Check` / `Call €X.XX` | `Bet` / `Raise to €Y.YY`),
+  // notice `zone` (`x: potRoi.x - 0.28, w: 0.38`) can span across ALL 3 red buttons (`Fold`, `Call €X`, `Raise to €Y`).
+  // First check ONLY the white pixels INSIDE red buttons (`isRedBtnPixel`), so chat/footer text never interferes!
   const w = img.width;
   const h = img.height;
+  const mask = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = (y * w + x) * 4;
+      const r = img.data[p];
+      const g = img.data[p + 1];
+      const b = img.data[p + 2];
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (sat < 48 && lum >= 165) {
+        // Confirm nearby pixel (within +/- 8px horizontally) is red button background
+        let nearRed = false;
+        for (let dx = -10; dx <= 10; dx += 5) {
+          const nx = Math.max(0, Math.min(w - 1, x + dx));
+          const np = (y * w + nx) * 4;
+          if (img.data[np] >= 120 && img.data[np] > img.data[np + 1] + 35 && img.data[np] > img.data[np + 2] + 35) {
+            nearRed = true;
+            break;
+          }
+        }
+        if (nearRed) mask[y * w + x] = 1;
+      }
+    }
+  }
+  const btnBands = findVerticalBands(mask, w, h).filter((b) => b.y1 - b.y0 + 1 >= Math.max(8, Math.floor(h * 0.10)));
+  for (const band of btnBands) {
+    const bw = band.x1 - band.x0 + 1;
+    const colHits = new Int32Array(bw);
+    for (let dx = 0; dx < bw; dx++) {
+      let c = 0;
+      for (let y = band.y0; y <= band.y1; y++) if (mask[y * w + band.x0 + dx]) c++;
+      colHits[dx] = c;
+    }
+    // Split horizontal button labels separated by wide empty gaps (>= bandHeight * 0.72)
+    const bh = band.y1 - band.y0 + 1;
+    const labelBoxes: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
+    let inSeg = false;
+    let sx = 0;
+    let gap = 0;
+    for (let dx = 0; dx < bw; dx++) {
+      if (colHits[dx] > 0) {
+        if (!inSeg) {
+          inSeg = true;
+          sx = dx;
+        }
+        gap = 0;
+      } else if (inSeg) {
+        gap++;
+        if (gap >= Math.max(10, Math.round(bh * 0.72))) {
+          labelBoxes.push({ x0: band.x0 + sx, y0: band.y0, x1: band.x0 + dx - gap, y1: band.y1 });
+          inSeg = false;
+        }
+      }
+    }
+    if (inSeg) labelBoxes.push({ x0: band.x0 + sx, y0: band.y0, x1: band.x0 + bw - 1, y1: band.y1 });
+
+  const callCheckIdx = (() => {
+    for (let i = 0; i < labelBoxes.length; i++) {
+      const lb = labelBoxes[i];
+      const act = matchActionBadgeFast(mask, w, lb);
+      if (act === 'check') return { hasTurn: true, toCall: 0 };
+      if (act === 'call' && i + 1 < labelBoxes.length) {
+        const nextNum = matchNumericBandFast(mask, w, labelBoxes[i + 1]);
+        if (nextNum && nextNum.value > 0) return { hasTurn: true, toCall: nextNum.value };
+      }
+      if (act === 'fold' || act === 'bet') continue;
+      const lbW = lb.x1 - lb.x0 + 1;
+      const lbH = lb.y1 - lb.y0 + 1;
+      let spaceStart = -1;
+      let spaceEnd = -1;
+      let sawInk = false;
+      for (let dx = 0; dx < lbW; dx++) {
+        let colOn = false;
+        for (let dy = 0; dy < lbH; dy++) {
+          if (mask[(lb.y0 + dy) * w + lb.x0 + dx]) {
+            colOn = true;
+            break;
+          }
+        }
+        if (colOn) {
+          if (spaceStart >= 0 && spaceEnd - spaceStart + 1 >= Math.max(3, Math.round(lbH * 0.16))) {
+            break;
+          }
+          spaceStart = -1;
+          sawInk = true;
+        } else if (sawInk) {
+          if (spaceStart < 0) spaceStart = dx;
+          spaceEnd = dx;
+        }
+      }
+      if (spaceStart > 4 && spaceEnd >= spaceStart) {
+        const leftTight = findTightForegroundBox(mask, w, h, {
+          x0: lb.x0,
+          y0: lb.y0,
+          x1: lb.x0 + spaceStart - 1,
+          y1: lb.y1,
+        });
+        const rightTight = findTightForegroundBox(mask, w, h, {
+          x0: lb.x0 + spaceEnd + 1,
+          y0: lb.y0,
+          x1: lb.x1,
+          y1: lb.y1,
+        });
+        const leftAct = leftTight ? matchActionBadgeFast(mask, w, leftTight) : null;
+        if (leftAct === 'call' && rightTight) {
+          const num = matchNumericBandFast(mask, w, rightTight);
+          if (num && num.value > 0) {
+            return { hasTurn: true, toCall: num.value };
+          }
+        }
+      }
+    }
+    return null;
+  })();
+  if (callCheckIdx) return callCheckIdx;
+  const allKnownNonCall =
+    labelBoxes.length >= 2 &&
+    labelBoxes.every((lb) => {
+      const a = matchActionBadgeFast(mask, w, lb);
+      return a === 'fold' || a === 'bet' || a === 'raise' || a === 'allin';
+    });
+  if (allKnownNonCall) {
+    return { hasTurn: true, toCall: null };
+  }
+  }
+  if (btnBands.length === 0) return { hasTurn: redBtnPixels > 80, toCall: null };
+
+  // Fallback to Tesseract ONLY on the cropped band (not the huge 2500x324 box!), avoiding wasteful LSTM passes on blank button padding!
+  const targetOutBox = btnBands[0] ?? { x0: 0, y0: 0, x1: w - 1, y1: h - 1 };
+  const ow = Math.max(1, targetOutBox.x1 - targetOutBox.x0 + 1);
+  const oh = Math.max(1, targetOutBox.y1 - targetOutBox.y0 + 1);
+  const pad = 12;
   const out = document.createElement('canvas');
-  out.width = w;
-  out.height = h;
+  out.width = ow + pad * 2;
+  out.height = oh + pad * 2;
   const octx = out.getContext('2d');
   if (!octx) return { hasTurn: redBtnPixels > 80, toCall: null };
-  const outImg = octx.createImageData(w, h);
-  for (let i = 0; i < w * h; i++) {
-    const p = i * 4;
-    const r = img.data[p];
-    const g = img.data[p + 1];
-    const b = img.data[p + 2];
-    const sat = Math.max(r, g, b) - Math.min(r, g, b);
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    const v = sat < 48 && lum >= 165 ? 0 : 255;
-    outImg.data[p] = v;
-    outImg.data[p + 1] = v;
-    outImg.data[p + 2] = v;
-    outImg.data[p + 3] = 255;
+  octx.fillStyle = '#ffffff';
+  octx.fillRect(0, 0, out.width, out.height);
+  const outImg = octx.getImageData(pad, pad, ow, oh);
+  for (let y = 0; y < oh; y++) {
+    for (let x = 0; x < ow; x++) {
+      const v = mask[(targetOutBox.y0 + y) * w + (targetOutBox.x0 + x)] ? 0 : 255;
+      const p = (y * ow + x) * 4;
+      outImg.data[p] = v;
+      outImg.data[p + 1] = v;
+      outImg.data[p + 2] = v;
+      outImg.data[p + 3] = 255;
+    }
   }
-  octx.putImageData(outImg, 0, 0);
+  octx.putImageData(outImg, pad, pad);
 
   const worker = await getActionWorker();
   const { data } = await worker.recognize(out);
@@ -935,8 +1079,35 @@ export async function readNumericRoi(
   const nw = Math.max(1, numericBand.x1 - numericBand.x0 + 1);
   const nh = Math.max(1, numericBand.y1 - numericBand.y0 + 1);
 
-  // On seat_bet ROIs, also zero out saturated chip icon pixels from the rendered OCR canvas
+  // Fast <1ms zero-OCR path: build cleaned mask (with saturated chip pixels zeroed on seat_bet)
+  // and match crisp PokerStars digits directly before touching Tesseract WASM!
   const stripSaturatedChip = roi.category === 'seat_bet';
+  const cleanMask = new Uint8Array(nw * nh);
+  for (let y = 0; y < nh; y++) {
+    for (let x = 0; x < nw; x++) {
+      const idx = (numericBand.y0 + y) * width + (numericBand.x0 + x);
+      let on = mask[idx] === 1;
+      if (on && stripSaturatedChip) {
+        const p = idx * 4;
+        const sat = Math.max(img.data[p], img.data[p + 1], img.data[p + 2]) - Math.min(img.data[p], img.data[p + 1], img.data[p + 2]);
+        if (sat > 42) on = false;
+      }
+      if (on) cleanMask[y * nw + x] = 1;
+    }
+  }
+  const fastNum = matchNumericBandFast(cleanMask, nw, { x0: 0, y0: 0, x1: nw - 1, y1: nh - 1 });
+  if (fastNum && fastNum.confidence >= 72) {
+    const maxReasonable =
+      roi.category === 'seat_bet'
+        ? Math.max(50, bigBlind * 250)
+        : roi.category === 'pot'
+          ? Math.max(100, bigBlind * 500)
+          : Number.POSITIVE_INFINITY;
+    if (fastNum.value <= maxReasonable && (bigBlind <= 0 || fastNum.value / bigBlind <= 5000)) {
+      return fastNum.value;
+    }
+  }
+
   const pad = 16;
   const out = document.createElement('canvas');
   out.width = nw + pad * 2;
@@ -948,16 +1119,7 @@ export async function readNumericRoi(
     const outImg = octx.getImageData(pad, pad, nw, nh);
     for (let y = 0; y < nh; y++) {
       for (let x = 0; x < nw; x++) {
-        const sy = numericBand.y0 + y;
-        const sx = numericBand.x0 + x;
-        const idx = sy * width + sx;
-        let on = mask[idx] === 1;
-        if (on && stripSaturatedChip) {
-          const p = idx * 4;
-          const sat = Math.max(img.data[p], img.data[p + 1], img.data[p + 2]) - Math.min(img.data[p], img.data[p + 1], img.data[p + 2]);
-          if (sat > 42) on = false;
-        }
-        const v = on ? 0 : 255;
+        const v = cleanMask[y * nw + x] ? 0 : 255;
         const dst = (y * nw + x) * 4;
         outImg.data[dst] = v;
         outImg.data[dst + 1] = v;
@@ -1437,8 +1599,8 @@ export async function readCardRoiWithDebug(
   })();
 
   const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.68 && hasTwoHorizontalComponents);
-  const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.50 && rankAspectRatio <= 0.72 && !hasTwoHorizontalComponents && !rawRankText.includes('10'));
-  if (fastMatch && fastMatch.score >= 0.80 && fastTenValid && fastEightValid) {
+  const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.48 && rankAspectRatio <= 0.78 && !hasTwoHorizontalComponents);
+  if (fastMatch && fastMatch.score >= 0.76 && fastTenValid && fastEightValid) {
     rank = fastMatch.rank;
     rawRankText = `TPL:${fastMatch.rank}`;
     confidence = Math.round(fastMatch.score * 100);

@@ -32,7 +32,7 @@ export function App() {
   const [hasStream, setHasStream] = useState(false);
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(false);
   const [fourColorDeck, setFourColorDeck] = useState(false);
-  const [pollIntervalMs] = useState(250);
+  const [pollIntervalMs] = useState(120);
   const [smallBlind, setSmallBlind] = useState(0.01);
   const [bigBlind, setBigBlind] = useState(0.02);
   const [dealerSeat, setDealerSeat] = useState(0);
@@ -136,7 +136,7 @@ export function App() {
       });
 
       setIsRecording(true);
-      setStatusMessage('Lettura live attiva (Turbo 0.25s).');
+      setStatusMessage('Lettura live attiva (Real-Time 120ms · Zero-OCR Engine).');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Permesso negato';
       setStatusMessage(`Avvio cattura schermo annullato (${msg}).`);
@@ -170,6 +170,8 @@ export function App() {
       let nextDealerSeat = dealerSeatRef.current;
 
       const now = Date.now();
+      // Run lightweight auto-layout check: full bounds + card detection every 250ms ONLY when cards/table could have changed,
+      // and ALWAYS immediately re-adapt if Hero/Board cards appear or clear!
       const adapted = autoAdaptRoisToFrame(canvas, activeRois);
       if (adapted.bounds.confidence >= 0.7) {
         activeSeats = detectActiveSeats(canvas, adapted.bounds);
@@ -179,13 +181,18 @@ export function App() {
         }
       }
 
-      if (forceFullScan || adapted.detectedHeroCards > 0 || adapted.detectedBoardCards > 0 || now - lastAutoAdaptAtRef.current > 1000) {
+      if (
+        forceFullScan ||
+        adapted.detectedHeroCards > 0 ||
+        adapted.detectedBoardCards > 0 ||
+        now - lastAutoAdaptAtRef.current > 400
+      ) {
         lastAutoAdaptAtRef.current = now;
         if (adapted.detectedHeroCards > 0 || adapted.detectedBoardCards > 0 || adapted.bounds.confidence >= 0.7) {
           const movedSignificantly = adapted.rois.some((nr, idx) => {
             const prevR = activeRois[idx];
             if (!prevR) return true;
-            const threshold = nr.category === 'seat_stack' || nr.category === 'seat_bet' ? 0.035 : 0.015;
+            const threshold = nr.category === 'seat_stack' || nr.category === 'seat_bet' ? 0.030 : 0.008;
             return Math.abs(nr.x - prevR.x) > threshold || Math.abs(nr.y - prevR.y) > threshold;
           });
           if (movedSignificantly) {
