@@ -187,12 +187,11 @@ function findHeroCardSeam(canvas: HTMLCanvasElement, merged: PixelRect): number 
   ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, dw, dh);
   const data = ctx.getImageData(0, 0, dw, dh).data;
 
-  // Scan columns from 34% to 55% of merged card blob; a card-edge shadow/border is dark continuously from near top to near bottom!
-  // Restricting to [0.34..0.55] ensures Card 1's rank/pip (at 0.08..0.30) is NEVER mistaken for the dividing seam!
+  // Scan columns from 27% to 48% of merged card blob; a card-edge shadow/border is dark continuously from near top to near bottom!
   let bestCol = -1;
   let bestDarkHits = -1;
-  const xStart = Math.floor(dw * 0.34);
-  const xEnd = Math.floor(dw * 0.55);
+  const xStart = Math.floor(dw * 0.27);
+  const xEnd = Math.floor(dw * 0.48);
   for (let x = xStart; x <= xEnd; x++) {
     let darkHits = 0;
     for (let y = Math.floor(dh * 0.10); y < Math.floor(dh * 0.90); y++) {
@@ -334,8 +333,8 @@ function detectNameplateStackBox(
   ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, dw, dh);
   const data = ctx.getImageData(0, 0, dw, dh).data;
 
-  // Step A: Find horizontal neutral-bright text pixels (nickname & stack digits, lum >= 115, low saturation)
-  // Excludes green felt, red card backs, and colorful avatars, while still catching dimmed folded-player text!
+  // Step A: Find horizontal neutral-bright text pixels (nickname & stack digits).
+  // Lower threshold (`lum >= 76`) so dimmed folded/waiting seats like MauroEl709 (€1.96) and Vhannibal965 (€2) are still detected!
   const textMask = new Uint8Array(dw * dh);
   for (let i = 0; i < dw * dh; i++) {
     const p = i * 4;
@@ -344,20 +343,17 @@ function detectNameplateStackBox(
     const b = data[p + 2];
     const sat = Math.max(r, g, b) - Math.min(r, g, b);
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if (sat < 38 && lum >= 110) {
+    if (sat < 36 && lum >= 76) {
       textMask[i] = 1;
     }
   }
 
-  // Group into connected components of text/border segments and look for pairs of stacked horizontal text lines
-  // (or a bright silver nameplate border enclosing text lines).
-  // Actually even cleaner: scan rows for horizontal runs of text pixels (width 15..95px, height 5..18px)
-  // by dilating textMask horizontally by 3px so characters in "€2.77" or "albagiotto" merge into a single line bar!
+  // Dilate horizontally by 2px so characters in "€2.32" / "FeedBett" merge into a word bar without merging into outer border lines
   const lineMask = new Uint8Array(dw * dh);
   for (let y = 0; y < dh; y++) {
     for (let x = 0; x < dw; x++) {
       if (!textMask[y * dw + x]) continue;
-      for (let dx = -3; dx <= 3; dx++) {
+      for (let dx = -2; dx <= 2; dx++) {
         const nx = x + dx;
         if (nx >= 0 && nx < dw) lineMask[y * dw + nx] = 1;
       }
@@ -408,17 +404,16 @@ function detectNameplateStackBox(
 
       const bw = maxX - minX + 1;
       const bh = maxY - minY + 1;
-      // Text line bars are horizontal: 14..105px wide, 5..18px tall, fill ratio > 0.35 (rejects hollow outer frame borders!)
       const fill = area / Math.max(1, bw * bh);
-      if (bw >= 14 && bw <= dw * 0.72 && bh >= 5 && bh <= 18 && bw >= bh * 1.4 && fill >= 0.30) {
+      // Reject thin 1-3px horizontal divider lines (`bh >= 6`) and wide table-border/chat bars (`bw <= dw * 0.62`)
+      if (bw >= 14 && bw <= dw * 0.62 && bh >= 6 && bh <= 18 && bw >= bh * 1.3 && fill >= 0.32) {
         textLines.push({ x0: minX, y0: minY, x1: maxX, y1: maxY, w: bw, h: bh, area });
       }
     }
   }
 
-  // Find a vertically stacked pair (Nickname line above, Stack line below):
-  // - Vertically separated by 6..28px (`dy` between centers)
-  // - Horizontally overlapping (`min(x1) - max(x0) > -15`)
+  // Find a vertically stacked pair (Nickname line above, Stack line below) inside the dark nameplate:
+  // If 3 lines exist (e.g. divider + nickname + stack), prefer the LOWER pair (`botCy` bias) so we ALWAYS lock onto Stack (`€0.73`), NEVER Nickname (`FeedBett`)!
   let bestStackLine: (typeof textLines)[0] | null = null;
   let bestPairScore = -1;
 
@@ -435,14 +430,18 @@ function detectNameplateStackBox(
       const dy = botCy - topCy;
       const dx = Math.abs(botCx - topCx);
 
-      if (dy >= 7 && dy <= 28 && dx <= Math.max(top.w, bot.w) * 0.55 + 8) {
-        // Prefer pairs whose dark background between top & bot lines is charcoal nameplate (`lum < 85`)
+      if (dy >= 9 && dy <= 28 && dx <= Math.max(top.w, bot.w) * 0.45 + 6) {
+        // Check dark charcoal nameplate pixels directly around both lines
         const midY = Math.round((top.y1 + bot.y0) / 2);
         const midX = Math.round((topCx + botCx) / 2);
         const midIdx = (Math.min(dh - 1, Math.max(0, midY)) * dw + Math.min(dw - 1, Math.max(0, midX))) * 4;
         const midLum = 0.299 * data[midIdx] + 0.587 * data[midIdx + 1] + 0.114 * data[midIdx + 2];
-        if (midLum < 95) {
-          const score = bot.area + top.area * 0.5 - dx * 2;
+        const midSat =
+          Math.max(data[midIdx], data[midIdx + 1], data[midIdx + 2]) -
+          Math.min(data[midIdx], data[midIdx + 1], data[midIdx + 2]);
+        if (midLum >= 12 && midLum <= 85 && midSat < 25) {
+          // Prefer lower pair (`botCy`) and well-aligned centers (`- dx * 2`), rejecting super-wide top bars
+          const score = bot.area + top.area * 0.4 + botCy * 3 - dx * 2;
           if (score > bestPairScore) {
             bestPairScore = score;
             bestStackLine = bot;
@@ -454,9 +453,9 @@ function detectNameplateStackBox(
 
   if (!bestStackLine) return null;
 
-  // Pad cleanly around the detected stack text line ("€2.77", "€0.80", "€1.32") so OCR has crisp margin!
-  const padX = Math.max(8, Math.round(bestStackLine.w * 0.25));
-  const padY = Math.max(4, Math.round(bestStackLine.h * 0.45));
+  // Give generous vertical + horizontal margin around "€2.32" / "€0.73" so characters are never clipped!
+  const padX = Math.max(10, Math.round(bestStackLine.w * 0.32));
+  const padY = Math.max(6, Math.round(bestStackLine.h * 0.65));
   const rx0 = Math.max(0, bestStackLine.x0 - padX);
   const ry0 = Math.max(0, bestStackLine.y0 - padY);
   const rx1 = Math.min(dw - 1, bestStackLine.x1 + padX);
@@ -466,7 +465,7 @@ function detectNameplateStackBox(
     x: Number((zone.x + (rx0 / dw) * zone.w).toFixed(4)),
     y: Number((zone.y + (ry0 / dh) * zone.h).toFixed(4)),
     w: Number((((rx1 - rx0 + 1) / dw) * zone.w).toFixed(4)),
-    h: Number((Math.min(((ry1 - ry0 + 1) / dh) * zone.h, 0.055)).toFixed(4)),
+    h: Number((Math.min(0.062, Math.max(0.036, ((ry1 - ry0 + 1) / dh) * zone.h))).toFixed(4)),
   };
 }
 
@@ -516,23 +515,23 @@ export function autoAdaptRoisToFrame(
       {
         seat: 0,
         search: {
-          x: feltX + feltW * 0.34,
-          y: feltY + feltH * 0.68,
-          w: feltW * 0.34,
-          h: Math.min(1 - (feltY + feltH * 0.68), feltH * 0.30),
+          x: feltX + feltW * 0.36,
+          y: feltY + feltH * 0.72,
+          w: feltW * 0.32,
+          h: Math.min(1 - (feltY + feltH * 0.72), feltH * 0.36),
         },
-        fallbackStack: { x: feltX + feltW * 0.43, y: feltY + feltH * 0.85, w: feltW * 0.16, h: feltH * 0.065 },
+        fallbackStack: { x: feltX + feltW * 0.43, y: feltY + feltH * 0.87, w: feltW * 0.16, h: feltH * 0.065 },
         bet: { x: feltX + feltW * 0.43, y: feltY + feltH * 0.65, w: feltW * 0.16, h: feltH * 0.085 },
       },
       {
         seat: 1,
         search: {
-          x: Math.max(0, feltX - feltW * 0.10),
+          x: Math.max(0, feltX - feltW * 0.08),
           y: feltY + feltH * 0.48,
-          w: feltW * 0.34,
-          h: feltH * 0.34,
+          w: feltW * 0.32,
+          h: feltH * 0.28,
         },
-        fallbackStack: { x: Math.max(0, feltX + feltW * 0.02), y: feltY + feltH * 0.65, w: feltW * 0.16, h: feltH * 0.065 },
+        fallbackStack: { x: Math.max(0, feltX + feltW * 0.02), y: feltY + feltH * 0.64, w: feltW * 0.16, h: feltH * 0.065 },
         bet: { x: feltX + feltW * 0.14, y: feltY + feltH * 0.56, w: feltW * 0.13, h: feltH * 0.08 },
       },
       {
@@ -603,11 +602,12 @@ export function autoAdaptRoisToFrame(
 
   const pxAspect = canvas.width > 0 && canvas.height > 0 ? canvas.width / canvas.height : 16 / 9;
 
+  // Hero cards extend slightly below the bottom felt edge (`feltY + 0.58..1.08 * feltH`)!
   const heroZone = {
     x: feltX + feltW * 0.18,
     y: feltY + feltH * 0.58,
     w: feltW * 0.42,
-    h: feltH * 0.36,
+    h: Math.min(1 - (feltY + feltH * 0.58), feltH * 0.50),
   };
   const rawHeroRects = findCardComponentsInZone(canvas, heroZone).filter(
     (rc) => rc.h >= feltH * 0.12 && rc.w >= feltW * 0.020 && rc.w <= feltW * 0.35,
@@ -634,12 +634,17 @@ export function autoAdaptRoisToFrame(
     if (uwPx > uh * 0.72) {
       detectedHeroCards = 2;
       const mergedBox: PixelRect = { x0: ux0, y0: uy0, x1: ux1, y1: uy1, w: uw, h: uh, area: largest.area };
-      // Expected left edge of Card 2 from true card aspect ratio (`cardPxW ≈ 0.70 * cardPxH`)
-      const geomFrac = Math.max(0.32, Math.min(0.55, (uwPx - uh * 0.70) / Math.max(0.001, uwPx)));
+      // Expected left edge of Card 2 from true card aspect ratio (`cardPxW ≈ 0.70 * cardPxH`),
+      // refined by dark-seam search inside `[0.27 .. 0.48]` of the cluster!
+      const geomFrac = Math.max(0.28, Math.min(0.46, (uwPx - uh * 0.70) / Math.max(0.001, uwPx)));
       const seamFrac = findHeroCardSeam(canvas, mergedBox);
       const splitFrac =
-        seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.14 ? seamFrac : geomFrac;
-      const c2Start = ux0 + uw * Math.min(0.56, splitFrac + 0.015);
+        seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.12 ? seamFrac : geomFrac;
+      const c2Start = ux0 + uw * Math.min(0.48, splitFrac + 0.015);
+      // Use card1's vertical top `uy0` for hero_1, and check if Card 2 starts slightly lower (`cluster` right component `y0`)
+      const rightCard = cluster.find((c) => c.x0 >= ux0 + uw * 0.25 && c.area >= largest.area * 0.35);
+      const c2Y0 = rightCard ? Math.min(uy0 + uh * 0.14, Math.max(uy0, rightCard.y0)) : uy0;
+      const c2H = rightCard ? Math.max(uh * 0.85, rightCard.h) : uh;
 
       setRoi('hero_1', {
         x: Math.max(0, ux0 - 0.004),
@@ -649,9 +654,9 @@ export function autoAdaptRoisToFrame(
       });
       setRoi('hero_2', {
         x: c2Start,
-        y: Math.max(0, uy0 - 0.006),
+        y: Math.max(0, c2Y0 - 0.006),
         w: Math.max(0.036, ux1 - c2Start + 0.004),
-        h: uh + 0.008,
+        h: c2H + 0.008,
       });
     }
   }
