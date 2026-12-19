@@ -187,24 +187,25 @@ function findHeroCardSeam(canvas: HTMLCanvasElement, merged: PixelRect): number 
   ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, dw, dh);
   const data = ctx.getImageData(0, 0, dw, dh).data;
 
-  // Scan columns from 22% to 58% of merged card blob; a card-edge shadow/border is dark across most rows!
+  // Scan columns from 34% to 55% of merged card blob; a card-edge shadow/border is dark continuously from near top to near bottom!
+  // Restricting to [0.34..0.55] ensures Card 1's rank/pip (at 0.08..0.30) is NEVER mistaken for the dividing seam!
   let bestCol = -1;
   let bestDarkHits = -1;
-  const xStart = Math.floor(dw * 0.22);
-  const xEnd = Math.floor(dw * 0.58);
+  const xStart = Math.floor(dw * 0.34);
+  const xEnd = Math.floor(dw * 0.55);
   for (let x = xStart; x <= xEnd; x++) {
     let darkHits = 0;
-    for (let y = Math.floor(dh * 0.12); y < Math.floor(dh * 0.88); y++) {
+    for (let y = Math.floor(dh * 0.10); y < Math.floor(dh * 0.90); y++) {
       const idx = (y * dw + x) * 4;
       const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-      if (lum < 155) darkHits++;
+      if (lum < 165) darkHits++;
     }
     if (darkHits > bestDarkHits) {
       bestDarkHits = darkHits;
       bestCol = x;
     }
   }
-  if (bestCol < 0 || bestDarkHits < dh * 0.40) return null;
+  if (bestCol < 0 || bestDarkHits < dh * 0.45) return null;
   return bestCol / dw;
 }
 
@@ -538,90 +539,90 @@ export function autoAdaptRoisToFrame(
 
     for (const sz of seatZones) {
       const detectedStack = detectNameplateStackBox(canvas, sz.search);
-      setRoi(`seat_${sz.seat}_stack`, detectedStack ?? sz.fallbackStack);
+      // If a player folded and their nameplate dimmed (detectedStack === null), preserve the previous seat stack ROI
+      // instead of jumping to fallbackStack!
+      const prevStack = baseList.find((r) => r.id === `seat_${sz.seat}_stack`);
+      const keepPrev = !detectedStack && prevStack && prevStack.w > 0.04;
+      setRoi(
+        `seat_${sz.seat}_stack`,
+        detectedStack ?? (keepPrev ? { x: prevStack.x, y: prevStack.y, w: prevStack.w, h: prevStack.h } : sz.fallbackStack),
+      );
       setRoi(`seat_${sz.seat}_bet`, sz.bet);
     }
 
     // Pot sits cleanly in the upper-center of the felt ABOVE the board cards (covers "Pot: €0.07\nContributed: €0.02")
     setRoi('pot', {
-      x: feltX + feltW * 0.36,
-      y: feltY + feltH * 0.18,
-      w: feltW * 0.28,
-      h: feltH * 0.14,
+      x: feltX + feltW * 0.38,
+      y: feltY + feltH * 0.19,
+      w: feltW * 0.24,
+      h: feltH * 0.11,
     });
   }
 
-  // 2. Auto-locate Hero hole cards in bottom-center/left-of-center of felt (handles overlapped left card)
-  // PokerStars Hero cards sit near the bottom edge of the felt (around y = feltY + 0.60*feltH .. 0.96*feltH)
-  // and slightly left of Hero's nameplate (`x = feltX + 0.22*feltW .. 0.62*feltW`).
-  // Also compute `heroZone` with a slightly lower luminance threshold inside `findCardComponentsInZone` or split merged blobs accurately:
-  // Wait: in `9♣ 3♠` overlapped on PokerStars, Hero Card 2 (`3♠`) sits ~44% across the merged 2-card white rectangle,
-  // and `3♠` has a LARGE central Spade pip in the card middle AND dark border shadow on the left edge of Card 2!
-  const heroZone = {
-    x: feltX + feltW * 0.22,
-    y: feltY + feltH * 0.60,
-    w: feltW * 0.45,
-    h: feltH * 0.44,
-  };
-  const heroRects = findCardComponentsInZone(canvas, heroZone).filter(
-    (rc) => rc.h >= feltH * 0.12 && rc.w >= feltW * 0.025 && rc.w <= feltW * 0.30,
-  );
-  let detectedHeroCards = 0;
+    // 1. Auto-locate Hero hole cards in bottom-center/left-of-center of felt (handles overlapped left card)
+    const heroZone = {
+      x: feltX + feltW * 0.18,
+      y: feltY + feltH * 0.58,
+      w: feltW * 0.44,
+      h: feltH * 0.44,
+    };
+      const heroRects = findCardComponentsInZone(canvas, heroZone).filter(
+        (rc) => rc.h >= feltH * 0.12 && rc.w >= feltW * 0.025 && rc.w <= feltW * 0.35,
+      );
+      let detectedHeroCards = 0;
 
-  if (heroRects.length >= 2) {
-    const sorted = [...heroRects].sort((a, b) => a.x0 - b.x0);
-    let c1 = sorted[0];
-    let c2 = sorted[1];
-    let bestScore = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < sorted.length - 1; i++) {
-      const a = sorted[i];
-      const b = sorted[i + 1];
-      const gap = Math.abs(b.x0 - a.x1);
-      const yDiff = Math.abs(b.y0 - a.y0);
-      const score = gap + yDiff * 2;
-      if (score < bestScore) {
-        bestScore = score;
-        c1 = a;
-        c2 = b;
+      if (heroRects.length >= 2) {
+        const sorted = [...heroRects].sort((a, b) => a.x0 - b.x0);
+        let c1 = sorted[0];
+        let c2 = sorted[1];
+        let bestScore = Number.POSITIVE_INFINITY;
+        for (let i = 0; i < sorted.length - 1; i++) {
+          const a = sorted[i];
+          const b = sorted[i + 1];
+          const gap = Math.abs(b.x0 - a.x1);
+          const yDiff = Math.abs(b.y0 - a.y0);
+          const score = gap + yDiff * 2;
+          if (score < bestScore) {
+            bestScore = score;
+            c1 = a;
+            c2 = b;
+          }
+        }
+        detectedHeroCards = 2;
+        setRoi('hero_1', {
+          x: c1.x0,
+          y: c1.y0,
+          w: Math.max(0.028, c1.w),
+          h: Math.max(0.06, c1.h),
+        });
+        setRoi('hero_2', {
+          x: c2.x0 + c2.w * 0.02,
+          y: c2.y0,
+          w: Math.max(0.035, c2.w * 0.96),
+          h: Math.max(0.06, c2.h),
+        });
+      } else if (heroRects.length === 1) {
+        const merged = heroRects[0];
+        if (merged.w > merged.h * 0.65) {
+          detectedHeroCards = 2;
+          // On PokerStars, Hero Card 2 overlaps Card 1 starting around 36%..52% of the merged 2-card width.
+          // Look ONLY in [0.34..0.55] for a tall thin shadow seam so Card 1's rank/pip at [0.10..0.32] is NEVER mistaken for the seam!
+          const splitFrac = findHeroCardSeam(canvas, merged) ?? 0.42;
+          const c2Start = merged.x0 + merged.w * Math.min(0.55, splitFrac + 0.015);
+          setRoi('hero_1', {
+            x: merged.x0,
+            y: merged.y0,
+            w: Math.max(0.028, merged.w * (splitFrac - 0.01)),
+            h: merged.h,
+          });
+          setRoi('hero_2', {
+            x: c2Start,
+            y: merged.y0,
+            w: Math.max(0.036, merged.x1 - c2Start),
+            h: merged.h,
+          });
+        }
       }
-    }
-    detectedHeroCards = 2;
-    // If Card 1 and Card 2 are separate rects (separated by the dark card border seam), ensure Card 1's width covers its top-left corner cleanly
-    // and Card 2 starts cleanly inside its white card face (inset +2% of c2.w so its left border line never pollutes rank/pip)!
-    setRoi('hero_1', {
-      x: c1.x0,
-      y: c1.y0,
-      w: Math.max(0.024, c1.w),
-      h: Math.max(0.055, c1.h),
-    });
-    setRoi('hero_2', {
-      x: c2.x0 + c2.w * 0.03,
-      y: c2.y0,
-      w: Math.max(0.032, c2.w * 0.94),
-      h: Math.max(0.055, c2.h),
-    });
-  } else if (heroRects.length === 1) {
-    const merged = heroRects[0];
-    if (merged.w > merged.h * 0.65) {
-      detectedHeroCards = 2;
-      // Split merged 2-card blob horizontally using vertical dark-seam detection between Card 1 and Card 2!
-      const splitFrac = findHeroCardSeam(canvas, merged) ?? 0.38;
-      // Shift Card 2 left edge +2.5% past the dark dividing seam so the border line never enters Card 2's corner crop!
-      const c2Start = merged.x0 + merged.w * Math.min(0.55, splitFrac + 0.025);
-      setRoi('hero_1', {
-        x: merged.x0 + merged.w * 0.015,
-        y: merged.y0,
-        w: Math.max(0.022, merged.w * (splitFrac - 0.02)),
-        h: merged.h,
-      });
-      setRoi('hero_2', {
-        x: c2Start,
-        y: merged.y0,
-        w: Math.max(0.032, merged.x1 - c2Start),
-        h: merged.h,
-      });
-    }
-  }
 
   const boardZone = {
     x: feltX + feltW * 0.18,

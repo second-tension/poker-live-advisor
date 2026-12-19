@@ -36,7 +36,7 @@ import {
 
 type CaptureMode = 'screen' | 'simulator';
 
-const ROI_STORAGE_KEY = 'poker_live_advisor_rois_v5';
+const ROI_STORAGE_KEY = 'poker_live_advisor_rois_v6';
 const PRESETS_STORAGE_KEY = 'poker_live_advisor_presets_v1';
 const ACTIVE_PRESET_STORAGE_KEY = 'poker_live_advisor_active_preset_v1';
 
@@ -332,12 +332,15 @@ export function App() {
         if (adapted.detectedHeroCards > 0 || adapted.detectedBoardCards > 0 || adapted.bounds.confidence >= 0.7) {
           const movedSignificantly = adapted.rois.some((nr, idx) => {
             const prevR = activeRois[idx];
-            return !prevR || Math.abs(nr.x - prevR.x) > 0.008 || Math.abs(nr.y - prevR.y) > 0.008;
+            if (!prevR) return true;
+            // Ignore small jitter (< 2%) and NEVER reset cache just because a folded seat's nameplate dimmed!
+            const threshold = nr.category === 'seat_stack' || nr.category === 'seat_bet' ? 0.035 : 0.015;
+            return Math.abs(nr.x - prevR.x) > threshold || Math.abs(nr.y - prevR.y) > threshold;
           });
           if (movedSignificantly) {
             activeRois = adapted.rois;
             saveRois(adapted.rois);
-            screenReaderRef.current.resetCache();
+            // Force a rescan of moved regions WITHOUT wiping already-valid pot/stacks/cards!
             forceDueToAdapt = true;
           }
         }

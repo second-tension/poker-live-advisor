@@ -197,7 +197,7 @@ export function hasCardFace(canvas: HTMLCanvasElement, roi: RoiBox): boolean {
  * Binarizes a canvas region into a clean binary foreground mask (1 = glyph/pip, 0 = background)
  * automatically handling both dark-on-light and light-on-dark/colored card themes.
  */
-function extractForegroundMask(img: ImageData): {
+export function extractForegroundMask(img: ImageData): {
   mask: Uint8Array;
   width: number;
   height: number;
@@ -471,8 +471,6 @@ export function detectSuit(
   let greenCount = 0;
   let darkCount = 0;
 
-  // Check if a red pip had red channel bleed into green/blue on compressed screen capture (e.g. WebRTC JPEG/VP8):
-  // On compressed screen streams, dark-red Hearts/Diamonds on white card background often have r > g + 22 && r > b + 22 (slightly lower than +35).
   for (let i = 0; i < img.data.length; i += 4) {
     const r = img.data[i];
     const g = img.data[i + 1];
@@ -480,29 +478,24 @@ export function detectSuit(
 
     if (r > 205 && g > 205 && b > 205) continue;
 
-    if (r > g + 22 && r > b + 20 && r > 95) redCount++;
+    if (r > g + 18 && r > b + 16 && r >= 85) redCount++;
     else if (b > r + 26 && b > g + 5 && b > 100) blueCount++;
     else if (g > r + 22 && g > b + 18 && g > 95) greenCount++;
-    else if (r < 110 && g < 110 && b < 110) darkCount++;
+    else if (r < 95 && g < 95 && b < 95) darkCount++;
   }
 
-  // Wait for 1-2s if the user didn't turn off fourColorDeck automatically:
-  // Actually let's also handle 2-color PokerStars cards cleanly even if fourColorDeck is toggled on!
-  // Wait: in 2-color PokerStars (see 7d + Kc), Hearts/Diamonds are red and Spades/Clubs are black.
   if (fourColorDeck) {
     const max = Math.max(redCount, blueCount, greenCount, darkCount);
     if (max === 0) return 's';
     if (max === redCount) {
-      // If a user kept "Mazzo 4 colori" checked while playing on a 2-color deck, still distinguish Heart vs Diamond by shape!
       return pipMask ? classifyPipShape(pipMask.mask, pipMask.width, pipMask.box, 'red') : 'h';
     }
     if (max === blueCount) return 'd';
     if (max === greenCount) return 'c';
-    // Black pip (darkCount): distinguish Spade vs Club by shape even if 4-color mode is checked!
     return pipMask ? classifyPipShape(pipMask.mask, pipMask.width, pipMask.box, 'black') : 's';
   }
 
-  const colorFamily: 'red' | 'black' = redCount > darkCount * 0.30 && redCount >= 6 ? 'red' : 'black';
+  const colorFamily: 'red' | 'black' = redCount >= 5 && redCount >= darkCount * 0.20 ? 'red' : 'black';
 
   if (pipMask) {
     return classifyPipShape(pipMask.mask, pipMask.width, pipMask.box, colorFamily);
@@ -600,6 +593,60 @@ export function parseNumericText(raw: string): number | null {
   return val;
 }
 
+export function isolateRightmostNumericWord(
+  mask: Uint8Array,
+  width: number,
+  targetBand: { x0: number; y0: number; x1: number; y1: number },
+): { x0: number; y0: number; x1: number; y1: number } {
+  const tw = Math.max(1, targetBand.x1 - targetBand.x0 + 1);
+  const th = Math.max(1, targetBand.y1 - targetBand.y0 + 1);
+
+  const colActive = new Uint8Array(tw);
+  for (let x = 0; x < tw; x++) {
+    for (let y = 0; y < th; y++) {
+      if (mask[(targetBand.y0 + y) * width + (targetBand.x0 + x)]) {
+        colActive[x] = 1;
+        break;
+      }
+    }
+  }
+  const wordRanges: Array<{ x0: number; x1: number }> = [];
+  let inW = false;
+  let wx0 = 0;
+  for (let x = 0; x < tw; x++) {
+    if (!inW && colActive[x]) {
+      inW = true;
+      wx0 = x;
+    } else if (inW && (!colActive[x] || x === tw - 1)) {
+      const wx1 = colActive[x] ? x : x - 1;
+      inW = false;
+      wordRanges.push({ x0: wx0, x1: wx1 });
+    }
+  }
+  // Merge character gaps into words, and require word width >= 6px so tiny noise specks don't steal rightmost word
+  const words: Array<{ x0: number; x1: number }> = [];
+  const maxGap = Math.max(4, Math.round(th * 0.25));
+  for (const r of wordRanges) {
+    const prev = words[words.length - 1];
+    if (prev && r.x0 - prev.x1 <= maxGap) {
+      prev.x1 = r.x1;
+    } else {
+      words.push({ ...r });
+    }
+  }
+  const meaningfulWords = words.filter((w) => w.x1 - w.x0 + 1 >= Math.max(6, Math.round(th * 0.35)));
+  if (meaningfulWords.length >= 2) {
+    const last = meaningfulWords[meaningfulWords.length - 1];
+    return {
+      x0: targetBand.x0 + last.x0,
+      y0: targetBand.y0,
+      x1: targetBand.x0 + last.x1,
+      y1: targetBand.y1,
+    };
+  }
+  return targetBand;
+}
+
 export async function readNumericRoi(
   sourceCanvas: HTMLCanvasElement,
   roi: RoiBox,
@@ -618,70 +665,19 @@ export async function readNumericRoi(
     if (mask[i]) fgCount++;
   }
   const fgRatio = fgCount / Math.max(1, mask.length);
-  if (fgRatio < 0.01 || fgRatio > 0.65) return null;
+  if (fgRatio < 0.002 || fgRatio > 0.65) return null;
 
-  // Isolate the exact text band:
-  // - For Pot boxes ("Pot: €0.08\nContributed: €0"), take the TOP band (`bands[0]`).
-  // - For Seat stacks (if nameplate leaked bottom of nickname above stack), take the BOTTOM band (`bands[bands.length - 1]`).
   const bands = findVerticalBands(mask, width, height);
+  // Filter out thin horizontal noise specks so Pot ALWAYS picks the band containing "Pot: €..."
+  const validBands = bands.filter((b) => b.y1 - b.y0 + 1 >= Math.max(8, Math.floor(height * 0.08)));
   const targetBand =
-    roi.category === 'pot' && bands.length >= 2
-      ? bands[0]
-      : roi.category === 'seat_stack' && bands.length >= 2
-        ? bands[bands.length - 1]
+    roi.category === 'pot' && validBands.length >= 1
+      ? validBands[0]
+      : roi.category === 'seat_stack' && validBands.length >= 1
+        ? validBands[validBands.length - 1]
         : { x0: 0, y0: 0, x1: width - 1, y1: height - 1 };
-  const tw = Math.max(1, targetBand.x1 - targetBand.x0 + 1);
-  const th = Math.max(1, targetBand.y1 - targetBand.y0 + 1);
 
-  // If `roi.category === 'pot'`, crop ONLY the right portion after "Pot:" so "Pot:" letters never confuse digit OCR,
-  // e.g. "Pot: €0.07" -> crop starts at the first horizontal gap after "Pot:" or skip leftmost 25% if wide!
-  const numericBand = (() => {
-    if (roi.category !== 'pot') return targetBand;
-    // Find horizontal segments in targetBand: "Pot:" is the leftmost word, "€0.07" is the rightmost word!
-    const colActive = new Uint8Array(tw);
-    for (let x = 0; x < tw; x++) {
-      for (let y = 0; y < th; y++) {
-        if (mask[(targetBand.y0 + y) * width + (targetBand.x0 + x)]) {
-          colActive[x] = 1;
-          break;
-        }
-      }
-    }
-    const wordRanges: Array<{ x0: number; x1: number }> = [];
-    let inW = false;
-    let wx0 = 0;
-    for (let x = 0; x < tw; x++) {
-      if (!inW && colActive[x]) {
-        inW = true;
-        wx0 = x;
-      } else if (inW && (!colActive[x] || x === tw - 1)) {
-        const wx1 = colActive[x] ? x : x - 1;
-        inW = false;
-        wordRanges.push({ x0: wx0, x1: wx1 });
-      }
-    }
-    // Merge segments separated by tiny 1-3px kerning gaps into words, then take the rightmost word ("€0.07")
-    const words: Array<{ x0: number; x1: number }> = [];
-    const maxGap = Math.max(4, Math.round(th * 0.28));
-    for (const r of wordRanges) {
-      const prev = words[words.length - 1];
-      if (prev && r.x0 - prev.x1 <= maxGap) {
-        prev.x1 = r.x1;
-      } else {
-        words.push({ ...r });
-      }
-    }
-    if (words.length >= 2) {
-      const last = words[words.length - 1];
-      return {
-        x0: targetBand.x0 + last.x0,
-        y0: targetBand.y0,
-        x1: targetBand.x0 + last.x1,
-        y1: targetBand.y1,
-      };
-    }
-    return targetBand;
-  })();
+  const numericBand = roi.category === 'pot' ? isolateRightmostNumericWord(mask, width, targetBand) : targetBand;
 
   const nw = Math.max(1, numericBand.x1 - numericBand.x0 + 1);
   const nh = Math.max(1, numericBand.y1 - numericBand.y0 + 1);
@@ -699,14 +695,11 @@ export async function readNumericRoi(
       for (let x = 0; x < nw; x++) {
         const sy = numericBand.y0 + y;
         const sx = numericBand.x0 + x;
-        const srcIdx = (sy * width + sx) * 4;
-        const lum = Math.round(0.299 * img.data[srcIdx] + 0.587 * img.data[srcIdx + 1] + 0.114 * img.data[srcIdx + 2]);
-        // Contrast-stretched inverted grayscale (dark text on white background) keeps anti-aliased '0' vs '8' crisp!
-        const gray = isInverted ? Math.max(0, Math.min(255, Math.round(255 - (lum - 45) * 1.45))) : lum;
+        const v = mask[sy * width + sx] ? 0 : 255;
         const dst = (y * nw + x) * 4;
-        outImg.data[dst] = gray;
-        outImg.data[dst + 1] = gray;
-        outImg.data[dst + 2] = gray;
+        outImg.data[dst] = v;
+        outImg.data[dst + 1] = v;
+        outImg.data[dst + 2] = v;
         outImg.data[dst + 3] = 255;
       }
     }
@@ -714,31 +707,55 @@ export async function readNumericRoi(
   }
 
   const worker = await getNumWorker();
-  const { data } = await worker.recognize(out);
-  if ((data.confidence ?? 0) < 42) return null;
+  let { data } = await worker.recognize(out);
+  // If rightmost word crop had low confidence or missed digits, retry once on the full targetBand (without word-splitting)
+  if (((data.confidence ?? 0) < 35 || !/\d/.test(data.text)) && numericBand !== targetBand) {
+    const twFull = Math.max(1, targetBand.x1 - targetBand.x0 + 1);
+    const thFull = Math.max(1, targetBand.y1 - targetBand.y0 + 1);
+    const outFull = document.createElement('canvas');
+    outFull.width = twFull + pad * 2;
+    outFull.height = thFull + pad * 2;
+    const fctx = outFull.getContext('2d');
+    if (fctx) {
+      fctx.fillStyle = '#ffffff';
+      fctx.fillRect(0, 0, outFull.width, outFull.height);
+      const fullImg = fctx.getImageData(pad, pad, twFull, thFull);
+      for (let y = 0; y < thFull; y++) {
+        for (let x = 0; x < twFull; x++) {
+          const v = mask[(targetBand.y0 + y) * width + (targetBand.x0 + x)] ? 0 : 255;
+          const dst = (y * twFull + x) * 4;
+          fullImg.data[dst] = v;
+          fullImg.data[dst + 1] = v;
+          fullImg.data[dst + 2] = v;
+          fullImg.data[dst + 3] = 255;
+        }
+      }
+      fctx.putImageData(fullImg, pad, pad);
+      const retryRes = await worker.recognize(outFull);
+      if (/\d/.test(retryRes.data.text) && (retryRes.data.confidence ?? 0) >= (data.confidence ?? 0)) {
+        data = retryRes.data;
+      }
+    }
+  }
+  void isInverted;
+  if ((data.confidence ?? 0) < 35) return null;
 
-  // Reject OCR text that has lots of stray non-numeric garbage or zero digits
   const rawTrimmed = data.text.trim();
   if (!/\d/.test(rawTrimmed)) return null;
 
   const parsed = parseNumericText(rawTrimmed);
   if (parsed === null) return null;
 
-  // On micro/low stakes (e.g. "€0.01" / "€0.02" / "€0.09" / "€0.77"), Tesseract sometimes drops the decimal point
-  // when a tiny dot is blurred by WebRTC ("0.02" -> "002" -> 2, or "0.09" -> "009" -> 9)
   const cleanedNumToken = rawTrimmed.replace(/[^0-9.,]/g, '');
   if (/^0\d{2}$/.test(cleanedNumToken) && !cleanedNumToken.includes('.') && !cleanedNumToken.includes(',')) {
     return Number((parseInt(cleanedNumToken, 10) / 100).toFixed(2));
   }
 
-  // Reject impossible OCR spikes (e.g. player nickname/avatar border misread as "29758" -> 1,487,900 BB!)
   const hadDecimal = /[.,]\d{1,2}/.test(rawTrimmed);
   const hasMultiplier = /[kKmM]/.test(rawTrimmed);
   if (bigBlind > 0 && !hasMultiplier) {
     const bbCount = parsed / bigBlind;
-    // Without an explicit decimal point or k/M suffix, > 1500 BB on a cash table is an OCR glitch (e.g. missed decimal or nickname)
     if (!hadDecimal && bbCount > 1500) return null;
-    // Even with a decimal, > 5000 BB is impossible on standard 6-max cash tables
     if (bbCount > 5000) return null;
   }
   if (roi.category === 'pot' && parsed > 1000) return null;
