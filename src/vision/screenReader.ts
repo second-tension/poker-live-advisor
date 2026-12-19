@@ -126,14 +126,15 @@ export class ScreenTableReader {
         }
       }
 
-      // Rotate through changed stack ROIs (2 per scan) so every seat updates smoothly without 5-second latency spikes
-      const batchSize = 2;
+      const unreadStacks = stackRois.filter((r) => r.seatIndex !== undefined && this.cachedStacks[r.seatIndex] === null);
+      const batchSize = options.forceFullScan ? stackRois.length : 3;
+      const sourceList = unreadStacks.length > 0 && !options.forceFullScan ? unreadStacks : stackRois;
       const orderedStacks =
-        stackRois.length <= batchSize
-          ? stackRois
-          : Array.from({ length: batchSize }, (_, k) => stackRois[(this.stackCursor + k) % stackRois.length]);
-      if (stackRois.length > 0) {
-        this.stackCursor = (this.stackCursor + batchSize) % stackRois.length;
+        sourceList.length <= batchSize
+          ? sourceList
+          : Array.from({ length: batchSize }, (_, k) => sourceList[(this.stackCursor + k) % sourceList.length]);
+      if (sourceList.length > 0 && !options.forceFullScan) {
+        this.stackCursor = (this.stackCursor + batchSize) % sourceList.length;
       }
       for (const roi of orderedStacks) {
         if (roi.seatIndex !== undefined) {

@@ -329,18 +329,21 @@ function detectNameplateStackBox(
   ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, dw, dh);
   const data = ctx.getImageData(0, 0, dw, dh).data;
 
-  const mask = new Uint8Array(dw * dh);
-  for (let i = 0; i < dw * dh; i++) {
-    const p = i * 4;
-    const r = data[p];
-    const g = data[p + 1];
-    const b = data[p + 2];
-    const sat = Math.max(r, g, b) - Math.min(r, g, b);
-    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if ((sat < 22 && lum >= 22 && lum <= 88) || (sat < 35 && lum > 140)) {
-      mask[i] = 1;
-    }
-  }
+      // Reject dark felt background / bright table edges: PokerStars nameplates are neutral charcoal (lum 20..95, low sat)
+      // Wait: if we include `lum > 140` here, white/silver borders or avatar highlights merge with or beat the nameplate!
+      // Instead, detect ONLY the dark neutral nameplate rectangle (`sat < 26 && lum >= 16 && lum <= 98`).
+      const mask = new Uint8Array(dw * dh);
+      for (let i = 0; i < dw * dh; i++) {
+        const p = i * 4;
+        const r = data[p];
+        const g = data[p + 1];
+        const b = data[p + 2];
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        if (sat < 26 && lum >= 16 && lum <= 98) {
+          mask[i] = 1;
+        }
+      }
 
   const visited = new Uint8Array(dw * dh);
   const queue = new Int32Array(dw * dh);
@@ -411,11 +414,13 @@ function detectNameplateStackBox(
 
   // Stack sits in the bottom 45% of the nameplate (skipping player nickname in top half and avatar on side).
   // Clamp height strictly so chat boxes or background text below cannot leak into the ROI!
-  const clampedH = Math.min(boxH * 0.44, 0.075);
+  const clampedH = Math.min(boxH * 0.44, 0.068);
+  // Note: PokerStars nameplates have the avatar circle on either the left side (Seat 1, 2, 0) or right side (Seat 4, 5).
+  // The text is centered inside the remaining 68% of the nameplate, so keep x inset 12% and width 76% (still inside nameplate!).
   return {
-    x: Number((boxX + boxW * 0.10).toFixed(4)),
+    x: Number((boxX + boxW * 0.12).toFixed(4)),
     y: Number((boxY + boxH * 0.52).toFixed(4)),
-    w: Number((boxW * 0.80).toFixed(4)),
+    w: Number((boxW * 0.76).toFixed(4)),
     h: Number(clampedH.toFixed(4)),
   };
 }
@@ -445,12 +450,18 @@ export function autoAdaptRoisToFrame(
 
   if (bounds.confidence >= 0.7) {
     // 6-Max PokerStars/standard seat geometry anchored to feltX/feltY/feltW/feltH:
-    // Seat 0 (Hero): bottom center-right, nameplate sits straddling bottom edge of felt
-    // Seat 1 (Bottom-Left): left side, lower half
-    // Seat 2 (Top-Left): left side, upper half
-    // Seat 3 (Top-Center): top center, straddling top edge of felt
-    // Seat 4 (Top-Right): right side, upper half
-    // Seat 5 (Bottom-Right): right side, lower half
+    // IMPORTANT — Clockwise seat order matching PokerTableView (`SEAT_COORDS`):
+    // Seat 0: Hero (Bottom Center)
+    // Seat 1: Bottom-Left  (8rob0303 / torino40)
+    // Seat 2: Top-Left     (Empty Seat / Mari6417)
+    // Seat 3: Top-Center   (Hidden/Top Seat)
+    // Seat 4: Top-Right    (tottifra888 / Darmatik)
+    // Seat 5: Bottom-Right (Strix720 / SEBASTIAN599)
+    //
+    // Note on PokerStars compact tables:
+    // - Left/right nameplates sit OUTSIDE or straddling the outer felt edge! If `search` only starts at `feltX + feltW*0.78`,
+    //   a nameplate starting at `feltX + feltW*0.74` or extending slightly outside the felt gets clipped!
+    // - And for Bets: PokerStars puts bet chips + text INWARD toward the felt center (`x` near `0.20..0.33` on left, `0.62..0.76` on right, `0.48..0.60` at bottom right of Hero cards).
     const seatZones: Array<{
       seat: number;
       search: { x: number; y: number; w: number; h: number };
@@ -459,39 +470,69 @@ export function autoAdaptRoisToFrame(
     }> = [
       {
         seat: 0,
-        search: { x: feltX + feltW * 0.36, y: feltY + feltH * 0.72, w: feltW * 0.30, h: feltH * 0.36 },
-        fallbackStack: { x: feltX + feltW * 0.44, y: feltY + feltH * 0.89, w: feltW * 0.17, h: feltH * 0.085 },
-        bet: { x: feltX + feltW * 0.42, y: feltY + feltH * 0.72, w: feltW * 0.14, h: feltH * 0.075 },
+        search: {
+          x: feltX + feltW * 0.34,
+          y: feltY + feltH * 0.66,
+          w: feltW * 0.36,
+          h: Math.min(1 - (feltY + feltH * 0.66), feltH * 0.40),
+        },
+        fallbackStack: { x: feltX + feltW * 0.44, y: feltY + feltH * 0.85, w: feltW * 0.19, h: feltH * 0.09 },
+        bet: { x: feltX + feltW * 0.44, y: feltY + feltH * 0.65, w: feltW * 0.16, h: feltH * 0.085 },
       },
       {
         seat: 1,
-        search: { x: Math.max(0, feltX - feltW * 0.05), y: feltY + feltH * 0.50, w: feltW * 0.25, h: feltH * 0.30 },
-        fallbackStack: { x: feltX + feltW * 0.01, y: feltY + feltH * 0.64, w: feltW * 0.16, h: feltH * 0.085 },
-        bet: { x: feltX + feltW * 0.18, y: feltY + feltH * 0.61, w: feltW * 0.13, h: feltH * 0.075 },
+        search: {
+          x: Math.max(0, feltX - feltW * 0.08),
+          y: feltY + feltH * 0.46,
+          w: feltW * 0.32,
+          h: feltH * 0.34,
+        },
+        fallbackStack: { x: Math.max(0, feltX + feltW * 0.01), y: feltY + feltH * 0.61, w: feltW * 0.18, h: feltH * 0.09 },
+        bet: { x: feltX + feltW * 0.19, y: feltY + feltH * 0.56, w: feltW * 0.15, h: feltH * 0.085 },
       },
       {
         seat: 2,
-        search: { x: Math.max(0, feltX - feltW * 0.05), y: feltY + feltH * 0.10, w: feltW * 0.25, h: feltH * 0.30 },
-        fallbackStack: { x: feltX + feltW * 0.01, y: feltY + feltH * 0.25, w: feltW * 0.16, h: feltH * 0.085 },
-        bet: { x: feltX + feltW * 0.18, y: feltY + feltH * 0.28, w: feltW * 0.13, h: feltH * 0.075 },
+        search: {
+          x: Math.max(0, feltX - feltW * 0.08),
+          y: feltY + feltH * 0.06,
+          w: feltW * 0.32,
+          h: feltH * 0.34,
+        },
+        fallbackStack: { x: Math.max(0, feltX + feltW * 0.01), y: feltY + feltH * 0.21, w: feltW * 0.18, h: feltH * 0.09 },
+        bet: { x: feltX + feltW * 0.19, y: feltY + feltH * 0.25, w: feltW * 0.15, h: feltH * 0.085 },
       },
       {
         seat: 3,
-        search: { x: feltX + feltW * 0.34, y: Math.max(0, feltY - feltH * 0.12), w: feltW * 0.32, h: feltH * 0.32 },
-        fallbackStack: { x: feltX + feltW * 0.40, y: feltY + feltH * 0.05, w: feltW * 0.17, h: feltH * 0.085 },
-        bet: { x: feltX + feltW * 0.42, y: feltY + feltH * 0.19, w: feltW * 0.16, h: feltH * 0.07 },
+        search: {
+          x: feltX + feltW * 0.33,
+          y: Math.max(0, feltY - feltH * 0.15),
+          w: feltW * 0.34,
+          h: feltH * 0.34,
+        },
+        fallbackStack: { x: feltX + feltW * 0.40, y: Math.max(0, feltY - feltH * 0.02), w: feltW * 0.19, h: feltH * 0.09 },
+        bet: { x: feltX + feltW * 0.42, y: feltY + feltH * 0.14, w: feltW * 0.16, h: feltH * 0.08 },
       },
       {
         seat: 4,
-        search: { x: feltX + feltW * 0.78, y: feltY + feltH * 0.10, w: Math.min(1 - (feltX + feltW * 0.78), feltW * 0.26), h: feltH * 0.30 },
-        fallbackStack: { x: feltX + feltW * 0.81, y: feltY + feltH * 0.25, w: feltW * 0.16, h: feltH * 0.085 },
-        bet: { x: feltX + feltW * 0.68, y: feltY + feltH * 0.28, w: feltW * 0.13, h: feltH * 0.075 },
+        search: {
+          x: feltX + feltW * 0.72,
+          y: feltY + feltH * 0.06,
+          w: Math.min(1 - (feltX + feltW * 0.72), feltW * 0.34),
+          h: feltH * 0.34,
+        },
+        fallbackStack: { x: feltX + feltW * 0.78, y: feltY + feltH * 0.21, w: feltW * 0.18, h: feltH * 0.09 },
+        bet: { x: feltX + feltW * 0.64, y: feltY + feltH * 0.25, w: feltW * 0.15, h: feltH * 0.085 },
       },
       {
         seat: 5,
-        search: { x: feltX + feltW * 0.78, y: feltY + feltH * 0.50, w: Math.min(1 - (feltX + feltW * 0.78), feltW * 0.26), h: feltH * 0.30 },
-        fallbackStack: { x: feltX + feltW * 0.81, y: feltY + feltH * 0.64, w: feltW * 0.16, h: feltH * 0.085 },
-        bet: { x: feltX + feltW * 0.68, y: feltY + feltH * 0.61, w: feltW * 0.13, h: feltH * 0.075 },
+        search: {
+          x: feltX + feltW * 0.72,
+          y: feltY + feltH * 0.46,
+          w: Math.min(1 - (feltX + feltW * 0.72), feltW * 0.34),
+          h: feltH * 0.34,
+        },
+        fallbackStack: { x: feltX + feltW * 0.78, y: feltY + feltH * 0.61, w: feltW * 0.18, h: feltH * 0.09 },
+        bet: { x: feltX + feltW * 0.64, y: feltY + feltH * 0.56, w: feltW * 0.15, h: feltH * 0.085 },
       },
     ];
 
@@ -501,23 +542,30 @@ export function autoAdaptRoisToFrame(
       setRoi(`seat_${sz.seat}_bet`, sz.bet);
     }
 
-    // Pot sits cleanly in the upper-center of the felt ABOVE the board cards (around y = feltY + 0.24*feltH .. 0.35*feltH)
+    // Pot sits cleanly in the upper-center of the felt ABOVE the board cards (covers "Pot: €0.07\nContributed: €0.02")
     setRoi('pot', {
-      x: feltX + feltW * 0.39,
-      y: feltY + feltH * 0.23,
-      w: feltW * 0.22,
-      h: feltH * 0.11,
+      x: feltX + feltW * 0.36,
+      y: feltY + feltH * 0.18,
+      w: feltW * 0.28,
+      h: feltH * 0.14,
     });
   }
 
   // 2. Auto-locate Hero hole cards in bottom-center/left-of-center of felt (handles overlapped left card)
+  // PokerStars Hero cards sit near the bottom edge of the felt (around y = feltY + 0.60*feltH .. 0.96*feltH)
+  // and slightly left of Hero's nameplate (`x = feltX + 0.22*feltW .. 0.62*feltW`).
+  // Also compute `heroZone` with a slightly lower luminance threshold inside `findCardComponentsInZone` or split merged blobs accurately:
+  // Wait: in `9♣ 3♠` overlapped on PokerStars, Hero Card 2 (`3♠`) sits ~44% across the merged 2-card white rectangle,
+  // and `3♠` has a LARGE central Spade pip in the card middle AND dark border shadow on the left edge of Card 2!
   const heroZone = {
     x: feltX + feltW * 0.22,
-    y: feltY + feltH * 0.62,
+    y: feltY + feltH * 0.60,
     w: feltW * 0.45,
-    h: feltH * 0.42,
+    h: feltH * 0.44,
   };
-  const heroRects = findCardComponentsInZone(canvas, heroZone);
+  const heroRects = findCardComponentsInZone(canvas, heroZone).filter(
+    (rc) => rc.h >= feltH * 0.12 && rc.w >= feltW * 0.025 && rc.w <= feltW * 0.30,
+  );
   let detectedHeroCards = 0;
 
   if (heroRects.length >= 2) {
@@ -538,15 +586,27 @@ export function autoAdaptRoisToFrame(
       }
     }
     detectedHeroCards = 2;
-    setRoi('hero_1', { x: c1.x0, y: c1.y0, w: Math.max(0.022, c1.w), h: Math.max(0.055, c1.h) });
-    setRoi('hero_2', { x: c2.x0, y: c2.y0, w: Math.max(0.032, c2.w), h: Math.max(0.055, c2.h) });
+    // If Card 1 and Card 2 are separate rects (separated by the dark card border seam), ensure Card 1's width covers its top-left corner cleanly
+    // and Card 2 starts cleanly inside its white card face (inset +2% of c2.w so its left border line never pollutes rank/pip)!
+    setRoi('hero_1', {
+      x: c1.x0,
+      y: c1.y0,
+      w: Math.max(0.024, c1.w),
+      h: Math.max(0.055, c1.h),
+    });
+    setRoi('hero_2', {
+      x: c2.x0 + c2.w * 0.03,
+      y: c2.y0,
+      w: Math.max(0.032, c2.w * 0.94),
+      h: Math.max(0.055, c2.h),
+    });
   } else if (heroRects.length === 1) {
     const merged = heroRects[0];
     if (merged.w > merged.h * 0.65) {
       detectedHeroCards = 2;
       // Split merged 2-card blob horizontally using vertical dark-seam detection between Card 1 and Card 2!
-      const splitFrac = findHeroCardSeam(canvas, merged) ?? 0.36;
-      // Shift Card 2 left edge +2% past the dark dividing seam so the border line never enters Card 2's corner crop!
+      const splitFrac = findHeroCardSeam(canvas, merged) ?? 0.38;
+      // Shift Card 2 left edge +2.5% past the dark dividing seam so the border line never enters Card 2's corner crop!
       const c2Start = merged.x0 + merged.w * Math.min(0.55, splitFrac + 0.025);
       setRoi('hero_1', {
         x: merged.x0 + merged.w * 0.015,

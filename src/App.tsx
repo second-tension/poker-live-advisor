@@ -36,7 +36,7 @@ import {
 
 type CaptureMode = 'screen' | 'simulator';
 
-const ROI_STORAGE_KEY = 'poker_live_advisor_rois_v4';
+const ROI_STORAGE_KEY = 'poker_live_advisor_rois_v5';
 const PRESETS_STORAGE_KEY = 'poker_live_advisor_presets_v1';
 const ACTIVE_PRESET_STORAGE_KEY = 'poker_live_advisor_active_preset_v1';
 
@@ -337,6 +337,7 @@ export function App() {
           if (movedSignificantly) {
             activeRois = adapted.rois;
             saveRois(adapted.rois);
+            screenReaderRef.current.resetCache();
             forceDueToAdapt = true;
           }
         }

@@ -610,7 +610,7 @@ export async function readNumericRoi(
   if (!ctx) return null;
 
   const img = ctx.getImageData(0, 0, cropped.width, cropped.height);
-  const { mask, width, height } = extractForegroundMask(img);
+  const { mask, width, height, isInverted } = extractForegroundMask(img);
 
   // Check if there is actually foreground text (prevents reading empty space / chip icon artifacts as random digits)
   let fgCount = 0;
@@ -633,22 +633,80 @@ export async function readNumericRoi(
   const tw = Math.max(1, targetBand.x1 - targetBand.x0 + 1);
   const th = Math.max(1, targetBand.y1 - targetBand.y0 + 1);
 
-  const pad = 14;
+  // If `roi.category === 'pot'`, crop ONLY the right portion after "Pot:" so "Pot:" letters never confuse digit OCR,
+  // e.g. "Pot: €0.07" -> crop starts at the first horizontal gap after "Pot:" or skip leftmost 25% if wide!
+  const numericBand = (() => {
+    if (roi.category !== 'pot') return targetBand;
+    // Find horizontal segments in targetBand: "Pot:" is the leftmost word, "€0.07" is the rightmost word!
+    const colActive = new Uint8Array(tw);
+    for (let x = 0; x < tw; x++) {
+      for (let y = 0; y < th; y++) {
+        if (mask[(targetBand.y0 + y) * width + (targetBand.x0 + x)]) {
+          colActive[x] = 1;
+          break;
+        }
+      }
+    }
+    const wordRanges: Array<{ x0: number; x1: number }> = [];
+    let inW = false;
+    let wx0 = 0;
+    for (let x = 0; x < tw; x++) {
+      if (!inW && colActive[x]) {
+        inW = true;
+        wx0 = x;
+      } else if (inW && (!colActive[x] || x === tw - 1)) {
+        const wx1 = colActive[x] ? x : x - 1;
+        inW = false;
+        wordRanges.push({ x0: wx0, x1: wx1 });
+      }
+    }
+    // Merge segments separated by tiny 1-3px kerning gaps into words, then take the rightmost word ("€0.07")
+    const words: Array<{ x0: number; x1: number }> = [];
+    const maxGap = Math.max(4, Math.round(th * 0.28));
+    for (const r of wordRanges) {
+      const prev = words[words.length - 1];
+      if (prev && r.x0 - prev.x1 <= maxGap) {
+        prev.x1 = r.x1;
+      } else {
+        words.push({ ...r });
+      }
+    }
+    if (words.length >= 2) {
+      const last = words[words.length - 1];
+      return {
+        x0: targetBand.x0 + last.x0,
+        y0: targetBand.y0,
+        x1: targetBand.x0 + last.x1,
+        y1: targetBand.y1,
+      };
+    }
+    return targetBand;
+  })();
+
+  const nw = Math.max(1, numericBand.x1 - numericBand.x0 + 1);
+  const nh = Math.max(1, numericBand.y1 - numericBand.y0 + 1);
+
+  const pad = 16;
   const out = document.createElement('canvas');
-  out.width = tw + pad * 2;
-  out.height = th + pad * 2;
+  out.width = nw + pad * 2;
+  out.height = nh + pad * 2;
   const octx = out.getContext('2d');
   if (octx) {
     octx.fillStyle = '#ffffff';
     octx.fillRect(0, 0, out.width, out.height);
-    const outImg = octx.getImageData(pad, pad, tw, th);
-    for (let y = 0; y < th; y++) {
-      for (let x = 0; x < tw; x++) {
-        const v = mask[(targetBand.y0 + y) * width + (targetBand.x0 + x)] ? 0 : 255;
-        const dst = (y * tw + x) * 4;
-        outImg.data[dst] = v;
-        outImg.data[dst + 1] = v;
-        outImg.data[dst + 2] = v;
+    const outImg = octx.getImageData(pad, pad, nw, nh);
+    for (let y = 0; y < nh; y++) {
+      for (let x = 0; x < nw; x++) {
+        const sy = numericBand.y0 + y;
+        const sx = numericBand.x0 + x;
+        const srcIdx = (sy * width + sx) * 4;
+        const lum = Math.round(0.299 * img.data[srcIdx] + 0.587 * img.data[srcIdx + 1] + 0.114 * img.data[srcIdx + 2]);
+        // Contrast-stretched inverted grayscale (dark text on white background) keeps anti-aliased '0' vs '8' crisp!
+        const gray = isInverted ? Math.max(0, Math.min(255, Math.round(255 - (lum - 45) * 1.45))) : lum;
+        const dst = (y * nw + x) * 4;
+        outImg.data[dst] = gray;
+        outImg.data[dst + 1] = gray;
+        outImg.data[dst + 2] = gray;
         outImg.data[dst + 3] = 255;
       }
     }
@@ -872,29 +930,81 @@ export async function readCardRoiWithDebug(
   let rawRankText = '';
   let confidence = 0;
 
-  // On Hero Carta 2 (`10c` read as `8s`), `10` has two characters ('1' and '0'):
-  // if `segs` has 2 wide components (left '1' + right '0' where right component is wide/oval '0') OR if fastMatch/OCR picks '8' on a wide glyph ('rankAspectRatio >= 0.78'),
-  // check the left vs right half of `finalRankBox`:
-  // An '8' is horizontally symmetric (left half fill ~ right half fill, middle narrow pinch, NO vertical white gap between two halves)!
-  // A '10' has a clear vertical empty column (0 foreground pixels) OR near-empty gap separating '1' on the left from '0' on the right!
+  // Reject `0` / `T` hallucination when the glyph is actually a single digit like `3`, `5`, `6`, `8`, `9`!
+  // On `3♠` in `9♣ 3♠` (screenshot: `9s Tc`):
+  // Why was `3` misread as `T` (`10`)?!
+  // Look closely at `hasTwoHorizontalComponents`:
+  // On `3`, if the top-left curve or center horizontal bar of `3` had a thin anti-aliased gap OR if the left border sliver of Card 2 leaked into `finalRankBox`,
+  // `hasTwoHorizontalComponents` saw 2 segments (left sliver/dot + right `3`) OR `fastMatch` matched `T` (`10`)!
+  // Check STRICTLY for `10`:
+  // A true `'10'` MUST have:
+  // 1) Left component width >= 15% of `finalRankBox` width AND left component height >= 70% of `finalRankBox` height (vertical stem of `'1'`)
+  // 2) Right component width >= 35% of `finalRankBox` width AND right component is a wide oval (`>= 75%` height)
+  // 3) Overall `rankAspectRatio >= 0.72`!
+  // A single curved digit like `'3'` or `'9'` has `rankAspectRatio ~ 0.50..0.68` and NEVER has a full-height vertical left stem separated by a clean full-height white column from a closed oval `'0'`!
   const hasTwoHorizontalComponents = (() => {
     const rw = finalRankBox.x1 - finalRankBox.x0 + 1;
-    if (rw < 8) return false;
-    let sawLeft = false;
-    let sawGap = false;
-    for (let x = finalRankBox.x0 + 1; x <= finalRankBox.x1 - 1; x++) {
+    const rh = finalRankBox.y1 - finalRankBox.y0 + 1;
+    if (rw < 10 || rh < 8 || rw / rh < 0.70) return false;
+
+    const colHits = new Int32Array(rw);
+    for (let dx = 0; dx < rw; dx++) {
       let hits = 0;
       for (let y = finalRankBox.y0; y <= finalRankBox.y1; y++) {
-        if (mask[y * width + x]) hits++;
+        if (mask[y * width + (finalRankBox.x0 + dx)]) hits++;
       }
-      if (hits > 0 && !sawGap) sawLeft = true;
-      else if (sawLeft && hits === 0) sawGap = true;
-      else if (sawGap && hits > 0) return true;
+      colHits[dx] = hits;
     }
-    return false;
+
+    // Find full-height column gap (`hits === 0`) between x = 18%..55% of rw
+    let gapX = -1;
+    for (let dx = Math.floor(rw * 0.16); dx <= Math.floor(rw * 0.55); dx++) {
+      if (colHits[dx] === 0) {
+        gapX = dx;
+        break;
+      }
+    }
+    if (gapX < 0) return false;
+
+    // Verify left component ('1') spans at least 65% of box height (not a tiny dot/serif of '3') and is >= 2px wide
+    let leftCols = 0;
+    let leftMinY = rh;
+    let leftMaxY = -1;
+    for (let dx = 0; dx < gapX; dx++) {
+      if (colHits[dx] > 0) leftCols++;
+      for (let dy = 0; dy < rh; dy++) {
+        if (mask[(finalRankBox.y0 + dy) * width + (finalRankBox.x0 + dx)]) {
+          if (dy < leftMinY) leftMinY = dy;
+          if (dy > leftMaxY) leftMaxY = dy;
+        }
+      }
+    }
+    const leftSpanH = leftMaxY >= leftMinY ? leftMaxY - leftMinY + 1 : 0;
+
+    // Verify right component ('0') spans at least 75% of box height and is at least 35% of total width
+    let rightCols = 0;
+    let rightMinY = rh;
+    let rightMaxY = -1;
+    for (let dx = gapX + 1; dx < rw; dx++) {
+      if (colHits[dx] > 0) rightCols++;
+      for (let dy = 0; dy < rh; dy++) {
+        if (mask[(finalRankBox.y0 + dy) * width + (finalRankBox.x0 + dx)]) {
+          if (dy < rightMinY) rightMinY = dy;
+          if (dy > rightMaxY) rightMaxY = dy;
+        }
+      }
+    }
+    const rightSpanH = rightMaxY >= rightMinY ? rightMaxY - rightMinY + 1 : 0;
+
+    return (
+      leftCols >= 2 &&
+      leftSpanH >= rh * 0.65 &&
+      rightCols >= Math.max(4, Math.floor(rw * 0.35)) &&
+      rightSpanH >= rh * 0.75
+    );
   })();
 
-  const fastTenValid = fastMatch?.rank !== 'T' || rankAspectRatio >= 0.68 || hasTwoHorizontalComponents;
+  const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.72 && hasTwoHorizontalComponents);
   const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.56 && !hasTwoHorizontalComponents);
   if (fastMatch && fastMatch.score >= 0.80 && fastTenValid && fastEightValid) {
     rank = fastMatch.rank;
@@ -910,11 +1020,18 @@ export async function readCardRoiWithDebug(
 
     if (hasTwoHorizontalComponents && (rank === '8' || rank === '6' || rank === 'Q' || rank === null)) {
       rank = 'T';
-    } else if (rank === 'T' && !hasTwoHorizontalComponents && rankAspectRatio < 0.70 && !rawRankText.includes('10') && !rawRankText.toUpperCase().includes('T')) {
-      rank = 'J';
+    } else if (
+      rank === 'T' &&
+      !hasTwoHorizontalComponents &&
+      rankAspectRatio < 0.74 &&
+      !rawRankText.includes('10') &&
+      !rawRankText.toUpperCase().includes('T')
+    ) {
+      // Only map narrow '1'/'I'/'L' -> 'J' if raw text actually looked like '1'/'I'/'L'/'T'; never turn '0'/'O' into 'J'!
+      rank = /[1IL]/.test(rawRankText.toUpperCase()) ? 'J' : null;
     }
 
-    if (!rank && fastMatch && fastMatch.score >= 0.52 && (fastMatch.rank !== 'T' || rankAspectRatio >= 0.68 || hasTwoHorizontalComponents)) {
+    if (!rank && fastMatch && fastMatch.score >= 0.52 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.72 && hasTwoHorizontalComponents))) {
       rank = fastMatch.rank;
       rawRankText = `TPL~:${fastMatch.rank}`;
       confidence = Math.round(fastMatch.score * 100);
@@ -967,7 +1084,11 @@ export async function readCardRoiWithDebug(
     }) ??
     undefined;
 
-  // Re-binarize the tight pip box locally for sharper pip waist/tip separation (prevents Otsu bloat from card corner text)
+  // When `bands.length === 1` on a wide corner crop (e.g. `3♠` on tilted Hero Card 2 where `3` and `♠` sit slightly side-by-side or only 1 band was merged),
+  // NEVER slice vertically if `bandHeight` is small, and when `resolvedPipBox` is resolved, make sure we don't include a neighbor card's shadow!
+  // Also for Hero cards tilted slightly clockwise/counterclockwise:
+  // On `9♣` (Hero Card 1, rotated ~-8 deg left), the top corner has `9` at y=5..35% and `♣` at y=38..68%.
+  // If `cornerW` was 0.72 on a narrow `hero_1` slice, `suitCanvas` is clean; let's also ensure `pipCrop` filters out faint grey pixels (`r>150 && g>150 && b>150`) before running `extractForegroundMask`!
   let pipMaskArg: { mask: Uint8Array; width: number; box: { x0: number; y0: number; x1: number; y1: number } } | undefined =
     resolvedPipBox ? { mask, width, box: resolvedPipBox } : undefined;
 
@@ -983,7 +1104,20 @@ export async function readCardRoiWithDebug(
       pctx.drawImage(suitCanvas, resolvedPipBox.x0, resolvedPipBox.y0, pw, ph, 0, 0, pw, ph);
       suitColorCanvas = pipCrop;
       const localPipImg = pctx.getImageData(0, 0, pw, ph);
+      // Use a strict foreground threshold on the white card background (`lum < 155`) for black pips,
+      // or fallback to `extractForegroundMask` for colored cards, so anti-aliased grey halo never thickens the Club waist into a Spade!
       const localExtracted = extractForegroundMask(localPipImg);
+      if (!localExtracted.isInverted) {
+        for (let i = 0; i < pw * ph; i++) {
+          const p = i * 4;
+          const r = localPipImg.data[p];
+          const g = localPipImg.data[p + 1];
+          const b = localPipImg.data[p + 2];
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          const isColoredPip = Math.max(r, g, b) - Math.min(r, g, b) > 30 && lum < 190;
+          localExtracted.mask[i] = lum < 145 || isColoredPip ? 1 : 0;
+        }
+      }
       const tightLocalBox = findTightForegroundBox(localExtracted.mask, pw, ph, {
         x0: 0,
         y0: 0,
