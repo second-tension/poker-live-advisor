@@ -204,10 +204,14 @@ export class HandStateMachine {
           }
 
           const betDelta = seat.bet - prevSeat.bet;
-          if (betDelta > 0.001) {
+          if (seat.lastAction === 'allin' && prevSeat.lastAction !== 'allin') {
+            this.pushAction(snapshot, seat, 'allin', Math.max(seat.bet, prevSeat.stack));
+          } else if (betDelta > 0.001) {
             let action: ActionType = 'call';
-            if (seat.stack <= 0.001) {
+            if (seat.stack <= 0.001 || seat.lastAction === 'allin') {
               action = 'allin';
+            } else if (seat.lastAction === 'raise' || seat.lastAction === 'bet' || seat.lastAction === 'call') {
+              action = seat.lastAction;
             } else if (seat.bet > prevMaxBet + 0.001) {
               const anyPriorRaiseThisStreet = this.currentActions.some(
                 (a) =>
@@ -219,6 +223,12 @@ export class HandStateMachine {
               action = 'call';
             }
             this.pushAction(snapshot, seat, action, seat.bet);
+          } else if (
+            seat.lastAction &&
+            seat.lastAction !== prevSeat.lastAction &&
+            (seat.lastAction === 'check' || seat.lastAction === 'call' || seat.lastAction === 'bet' || seat.lastAction === 'raise')
+          ) {
+            this.pushAction(snapshot, seat, seat.lastAction, seat.bet);
           } else if (!prevSeat.hasActedThisStreet && seat.hasActedThisStreet && seat.inHand) {
             this.pushAction(snapshot, seat, 'check', 0);
           }

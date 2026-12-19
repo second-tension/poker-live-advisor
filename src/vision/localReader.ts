@@ -4,10 +4,26 @@ import { matchRankFast } from './fastTemplateMatcher';
 
 let rankWorkerPromise: Promise<Worker> | null = null;
 let numWorkerPromise: Promise<Worker> | null = null;
+let actionWorkerPromise: Promise<Worker> | null = null;
 
 export function warmupOcrWorkers(): void {
   void getRankWorker();
   void getNumWorker();
+  void getActionWorker();
+}
+
+async function getActionWorker(): Promise<Worker> {
+  if (!actionWorkerPromise) {
+    actionWorkerPromise = (async () => {
+      const worker = await createWorker('eng');
+      await worker.setParameters({
+        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.- ',
+        tessedit_pageseg_mode: PSM.SINGLE_LINE,
+      });
+      return worker;
+    })();
+  }
+  return actionWorkerPromise;
 }
 
 async function getRankWorker(): Promise<Worker> {
@@ -48,6 +64,11 @@ export async function terminateOcrWorker(): Promise<void> {
     const w = await numWorkerPromise;
     await w.terminate();
     numWorkerPromise = null;
+  }
+  if (actionWorkerPromise) {
+    const w = await actionWorkerPromise;
+    await w.terminate();
+    actionWorkerPromise = null;
   }
 }
 
@@ -660,6 +681,73 @@ export function isolateRightmostNumericWord(
     };
   }
   return targetBand;
+}
+
+export async function readSeatActionBadge(
+  sourceCanvas: HTMLCanvasElement,
+  zone: { x: number; y: number; w: number; h: number },
+): Promise<'fold' | 'check' | 'call' | 'bet' | 'raise' | 'allin' | null> {
+  if (typeof document === 'undefined' || sourceCanvas.width === 0 || sourceCanvas.height === 0) return null;
+  const roi: RoiBox = {
+    id: 'action_badge_tmp',
+    label: 'Action',
+    category: 'seat_stack',
+    x: zone.x,
+    y: zone.y,
+    w: zone.w,
+    h: zone.h,
+  };
+  const cropped = cropRoiToCanvas(sourceCanvas, roi, 3);
+  const ctx = cropped.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  const img = ctx.getImageData(0, 0, cropped.width, cropped.height);
+  const { mask, width, height } = extractForegroundMask(img);
+
+  let fgCount = 0;
+  for (let i = 0; i < mask.length; i++) if (mask[i]) fgCount++;
+  const fgRatio = fgCount / Math.max(1, mask.length);
+  if (fgRatio < 0.005 || fgRatio > 0.65) return null;
+
+  const bands = findVerticalBands(mask, width, height);
+  const validBands = bands.filter((b) => b.y1 - b.y0 + 1 >= Math.max(8, Math.floor(height * 0.14)));
+  const topBand = validBands[0];
+  if (!topBand) return null;
+
+  const bw = Math.max(1, topBand.x1 - topBand.x0 + 1);
+  const bh = Math.max(1, topBand.y1 - topBand.y0 + 1);
+  const pad = 12;
+  const out = document.createElement('canvas');
+  out.width = bw + pad * 2;
+  out.height = bh + pad * 2;
+  const octx = out.getContext('2d');
+  if (!octx) return null;
+  octx.fillStyle = '#ffffff';
+  octx.fillRect(0, 0, out.width, out.height);
+  const outImg = octx.getImageData(pad, pad, bw, bh);
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      const v = mask[(topBand.y0 + y) * width + (topBand.x0 + x)] ? 0 : 255;
+      const dst = (y * bw + x) * 4;
+      outImg.data[dst] = v;
+      outImg.data[dst + 1] = v;
+      outImg.data[dst + 2] = v;
+      outImg.data[dst + 3] = 255;
+    }
+  }
+  octx.putImageData(outImg, pad, pad);
+
+  const worker = await getActionWorker();
+  const { data } = await worker.recognize(out);
+  if ((data.confidence ?? 0) < 35) return null;
+  const txt = data.text.toLowerCase().replace(/[^a-z]/g, '');
+  if (!txt) return null;
+  if (txt.includes('allin') || txt.includes('all1n') || txt.includes('allm')) return 'allin';
+  if (txt.includes('raise')) return 'raise';
+  if (txt.includes('bet')) return 'bet';
+  if (txt.includes('call')) return 'call';
+  if (txt.includes('check')) return 'check';
+  if (txt.includes('fold')) return 'fold';
+  return null;
 }
 
 export async function readNumericRoi(

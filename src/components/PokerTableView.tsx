@@ -105,11 +105,28 @@ export const PokerTableView: React.FC<PokerTableViewProps> = ({
               </div>
             </div>
             <div className="flex items-center justify-between gap-2 mt-0.5 text-[11px]">
-              <span className="text-slate-400">{(seat.stack / bb).toFixed(1)} BB</span>
-              {seat.bet > 0 && (
-                <span className="text-amber-300 font-semibold">
-                  Bet {(seat.bet / bb).toFixed(1)} BB
+              <span className="text-slate-400">
+                {seat.lastAction === 'allin' ? 'ALL-IN' : `${(seat.stack / bb).toFixed(1)} BB`}
+              </span>
+              {seat.lastAction && seat.lastAction !== 'post' ? (
+                <span
+                  className={`font-bold uppercase ${
+                    seat.lastAction === 'allin'
+                      ? 'text-rose-400'
+                      : seat.lastAction === 'raise' || seat.lastAction === 'bet'
+                        ? 'text-emerald-400'
+                        : 'text-amber-300'
+                  }`}
+                >
+                  {seat.lastAction}
+                  {seat.bet > 0 ? ` ${(seat.bet / bb).toFixed(1)}BB` : ''}
                 </span>
+              ) : (
+                seat.bet > 0 && (
+                  <span className="text-amber-300 font-semibold">
+                    Bet {(seat.bet / bb).toFixed(1)} BB
+                  </span>
+                )
               )}
             </div>
           </div>

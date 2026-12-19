@@ -4,6 +4,7 @@ import {
   computeRegionDiff,
   readCardRoiWithDebug,
   readNumericRoi,
+  readSeatActionBadge,
 } from './localReader';
 
 const POSITIONS_6MAX: Position6Max[] = ['BTN', 'SB', 'BB', 'UTG', 'MP', 'CO'];
@@ -23,6 +24,14 @@ export class ScreenTableReader {
   private cachedStacks: (number | null)[] = [null, null, null, null, null, null];
   private cachedBets: number[] = [0, 0, 0, 0, 0, 0];
   private cachedInHand: boolean[] = [true, true, true, true, true, true];
+  private cachedActions: Array<'fold' | 'check' | 'call' | 'bet' | 'raise' | 'allin' | undefined> = [
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+  ];
   private cachedCardDebugs = new Map<string, CardReadDebug>();
   private stackCursor = 0;
   private lastDealerSeat: number | null = null;
@@ -35,6 +44,7 @@ export class ScreenTableReader {
     this.cachedStacks = [null, null, null, null, null, null];
     this.cachedBets = [0, 0, 0, 0, 0, 0];
     this.cachedInHand = [true, true, true, true, true, true];
+    this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
     this.cachedCardDebugs.clear();
     this.stackCursor = 0;
     this.lastDealerSeat = null;
@@ -68,13 +78,33 @@ export class ScreenTableReader {
       }
     }
 
+    // Also detect pixel changes in the top half of each opponent nameplate (directly above `seat_stack`),
+    // where PokerStars briefly flashes "Check", "Call", "Bet", "Raise", "Fold", or "All In"!
+    const changedActionBadges: Array<{ seatIndex: number; zone: RoiBox }> = [];
+    for (const roi of rois) {
+      if (roi.category !== 'seat_stack' || roi.seatIndex === undefined || roi.seatIndex === 0) continue;
+      const badgeZone: RoiBox = {
+        id: `seat_${roi.seatIndex}_action`,
+        label: `S${roi.seatIndex} Action`,
+        category: 'seat_stack',
+        seatIndex: roi.seatIndex,
+        x: roi.x,
+        y: Math.max(0, roi.y - roi.h * 1.15),
+        w: roi.w,
+        h: Math.min(0.06, roi.h * 1.15),
+      };
+      if (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, badgeZone) >= 0.03) {
+        changedActionBadges.push({ seatIndex: roi.seatIndex, zone: badgeZone });
+      }
+    }
+
     const activeSeatChanged =
       options.activeSeats !== undefined &&
       options.activeSeats.some((v, idx) => v !== this.cachedInHand[idx]);
 
     this.prevImageData = currImageData;
 
-    if (changedRois.length === 0 && !activeSeatChanged && !options.forceFullScan) {
+    if (changedRois.length === 0 && changedActionBadges.length === 0 && !activeSeatChanged && !options.forceFullScan) {
       return null;
     }
 
@@ -128,10 +158,21 @@ export class ScreenTableReader {
       }),
     );
 
-    // If Flop cleared (new hand), clear Turn and River immediately as well
+    // If Flop cleared (new hand), clear Turn, River, and previous action badges immediately
     if (this.cachedBoardCards[0] === null && this.cachedBoardCards[1] === null && this.cachedBoardCards[2] === null) {
       this.cachedBoardCards[3] = null;
       this.cachedBoardCards[4] = null;
+    }
+
+    // Read any changed flashed nameplate action badges ("Check", "Call", "Bet", "Raise", "Fold", "All In")
+    for (const badge of changedActionBadges.slice(0, 3)) {
+      const act = await readSeatActionBadge(canvas, badge.zone);
+      if (act) {
+        this.cachedActions[badge.seatIndex] = act;
+        if (act === 'fold') {
+          this.cachedInHand[badge.seatIndex] = false;
+        }
+      }
     }
 
     if (options.forceFullScan) {
@@ -158,6 +199,9 @@ export class ScreenTableReader {
     const dealerChanged =
       this.lastDealerSeat !== null && this.lastDealerSeat !== options.dealerSeat;
     this.lastDealerSeat = options.dealerSeat;
+    if (boardJustChanged || dealerChanged) {
+      this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
+    }
 
     const betRois =
       boardJustChanged || dealerChanged
@@ -198,18 +242,26 @@ export class ScreenTableReader {
       const offset = (i - options.dealerSeat + 6) % 6;
       const position = POSITIONS_6MAX[offset];
       const stackVal = this.cachedStacks[i] ?? defaultStack;
+      const act = this.cachedActions[i];
+      const betVal =
+        act === 'allin' && (this.cachedBets[i] ?? 0) <= 0
+          ? stackVal
+          : (this.cachedBets[i] ?? 0);
       const isSeatInHand =
-        i === 0 ? heroCards.length > 0 || stackVal > 0 : this.cachedInHand[i] && (stackVal > 0 || (this.cachedBets[i] ?? 0) > 0);
+        i === 0
+          ? heroCards.length > 0 || stackVal > 0
+          : act !== 'fold' && this.cachedInHand[i] && (stackVal > 0 || betVal > 0);
       seats.push({
         seatIndex: i,
         name: i === 0 ? 'Hero' : `Seat ${i + 1}`,
-        stack: stackVal,
-        bet: this.cachedBets[i] ?? 0,
+        stack: act === 'allin' ? 0 : stackVal,
+        bet: betVal,
         inHand: isSeatInHand,
         isHero: i === 0,
         isDealer: i === options.dealerSeat,
         isActiveTurn: i === 0,
-        hasActedThisStreet: (this.cachedBets[i] ?? 0) > 0,
+        hasActedThisStreet: betVal > 0 || act === 'check' || act === 'call' || act === 'raise' || act === 'bet' || act === 'allin',
+        lastAction: act,
         position,
       });
     }
