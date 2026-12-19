@@ -307,16 +307,20 @@ function findCardComponentsInZone(
 }
 
 /**
- * Finds the best dark-grey nameplate box inside a seat search zone and returns the tight ROI
- * around its bottom text line (the player stack, e.g. "€1.33" or "€0.74").
+ * Finds the player's stack text ROI inside a seat search zone on PokerStars / standard 6-max tables.
+ * Strategy:
+ * 1. Prefer detecting the silver/grey rounded nameplate frame OR the horizontal white/light-grey text lines
+ *    (Nickname line on top, Stack line like "€0.80" / "€2.77" directly underneath) inside `zone`.
+ * 2. Specifically anchor on the Stack text line (bottom bright horizontal text band in the nameplate cluster)
+ *    so dark outer table backgrounds (`#242628`) can NEVER hijack or stretch the ROI!
  */
 function detectNameplateStackBox(
   canvas: HTMLCanvasElement,
   zone: { x: number; y: number; w: number; h: number },
 ): { x: number; y: number; w: number; h: number } | null {
   if (typeof document === 'undefined' || canvas.width === 0 || canvas.height === 0) return null;
-  const dw = 120;
-  const dh = 70;
+  const dw = 160;
+  const dh = 96;
   const tmp = document.createElement('canvas');
   tmp.width = dw;
   tmp.height = dh;
@@ -330,30 +334,44 @@ function detectNameplateStackBox(
   ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, dw, dh);
   const data = ctx.getImageData(0, 0, dw, dh).data;
 
-      // Reject dark felt background / bright table edges: PokerStars nameplates are neutral charcoal (lum 20..95, low sat)
-      // Wait: if we include `lum > 140` here, white/silver borders or avatar highlights merge with or beat the nameplate!
-      // Instead, detect ONLY the dark neutral nameplate rectangle (`sat < 26 && lum >= 16 && lum <= 98`).
-      const mask = new Uint8Array(dw * dh);
-      for (let i = 0; i < dw * dh; i++) {
-        const p = i * 4;
-        const r = data[p];
-        const g = data[p + 1];
-        const b = data[p + 2];
-        const sat = Math.max(r, g, b) - Math.min(r, g, b);
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        if (sat < 26 && lum >= 16 && lum <= 98) {
-          mask[i] = 1;
-        }
+  // Step A: Find horizontal neutral-bright text pixels (nickname & stack digits, lum >= 115, low saturation)
+  // Excludes green felt, red card backs, and colorful avatars, while still catching dimmed folded-player text!
+  const textMask = new Uint8Array(dw * dh);
+  for (let i = 0; i < dw * dh; i++) {
+    const p = i * 4;
+    const r = data[p];
+    const g = data[p + 1];
+    const b = data[p + 2];
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (sat < 38 && lum >= 110) {
+      textMask[i] = 1;
+    }
+  }
+
+  // Group into connected components of text/border segments and look for pairs of stacked horizontal text lines
+  // (or a bright silver nameplate border enclosing text lines).
+  // Actually even cleaner: scan rows for horizontal runs of text pixels (width 15..95px, height 5..18px)
+  // by dilating textMask horizontally by 3px so characters in "€2.77" or "albagiotto" merge into a single line bar!
+  const lineMask = new Uint8Array(dw * dh);
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      if (!textMask[y * dw + x]) continue;
+      for (let dx = -3; dx <= 3; dx++) {
+        const nx = x + dx;
+        if (nx >= 0 && nx < dw) lineMask[y * dw + nx] = 1;
       }
+    }
+  }
 
   const visited = new Uint8Array(dw * dh);
   const queue = new Int32Array(dw * dh);
-  let bestBox: { x0: number; y0: number; x1: number; y1: number; area: number } | null = null;
+  const textLines: Array<{ x0: number; y0: number; x1: number; y1: number; w: number; h: number; area: number }> = [];
 
-  for (let y = 0; y < dh; y++) {
-    for (let x = 0; x < dw; x++) {
+  for (let y = 2; y < dh - 2; y++) {
+    for (let x = 2; x < dw - 2; x++) {
       const start = y * dw + x;
-      if (!mask[start] || visited[start]) continue;
+      if (!lineMask[start] || visited[start]) continue;
 
       let head = 0;
       let tail = 0;
@@ -378,7 +396,7 @@ function detectNameplateStackBox(
 
         const neighbors = [cur - 1, cur + 1, cur - dw, cur + dw];
         for (const n of neighbors) {
-          if (n >= 0 && n < dw * dh && !visited[n] && mask[n]) {
+          if (n >= 0 && n < dw * dh && !visited[n] && lineMask[n]) {
             const nx = n % dw;
             if (Math.abs(nx - cx) <= 1) {
               visited[n] = 1;
@@ -390,39 +408,65 @@ function detectNameplateStackBox(
 
       const bw = maxX - minX + 1;
       const bh = maxY - minY + 1;
-      // Reject wide chat boxes (> 88% of search zone width or > 70% of search zone height)
-      if (
-        area > 180 &&
-        bw >= dw * 0.24 &&
-        bw <= dw * 0.88 &&
-        bh >= dh * 0.18 &&
-        bh <= dh * 0.72 &&
-        bw > bh * 1.25
-      ) {
-        if (!bestBox || area > bestBox.area) {
-          bestBox = { x0: minX, y0: minY, x1: maxX, y1: maxY, area };
+      // Text line bars are horizontal: 14..105px wide, 5..18px tall, fill ratio > 0.35 (rejects hollow outer frame borders!)
+      const fill = area / Math.max(1, bw * bh);
+      if (bw >= 14 && bw <= dw * 0.72 && bh >= 5 && bh <= 18 && bw >= bh * 1.4 && fill >= 0.30) {
+        textLines.push({ x0: minX, y0: minY, x1: maxX, y1: maxY, w: bw, h: bh, area });
+      }
+    }
+  }
+
+  // Find a vertically stacked pair (Nickname line above, Stack line below):
+  // - Vertically separated by 6..28px (`dy` between centers)
+  // - Horizontally overlapping (`min(x1) - max(x0) > -15`)
+  let bestStackLine: (typeof textLines)[0] | null = null;
+  let bestPairScore = -1;
+
+  for (let i = 0; i < textLines.length; i++) {
+    const top = textLines[i];
+    const topCx = (top.x0 + top.x1) / 2;
+    const topCy = (top.y0 + top.y1) / 2;
+
+    for (let j = 0; j < textLines.length; j++) {
+      if (i === j) continue;
+      const bot = textLines[j];
+      const botCx = (bot.x0 + bot.x1) / 2;
+      const botCy = (bot.y0 + bot.y1) / 2;
+      const dy = botCy - topCy;
+      const dx = Math.abs(botCx - topCx);
+
+      if (dy >= 7 && dy <= 28 && dx <= Math.max(top.w, bot.w) * 0.55 + 8) {
+        // Prefer pairs whose dark background between top & bot lines is charcoal nameplate (`lum < 85`)
+        const midY = Math.round((top.y1 + bot.y0) / 2);
+        const midX = Math.round((topCx + botCx) / 2);
+        const midIdx = (Math.min(dh - 1, Math.max(0, midY)) * dw + Math.min(dw - 1, Math.max(0, midX))) * 4;
+        const midLum = 0.299 * data[midIdx] + 0.587 * data[midIdx + 1] + 0.114 * data[midIdx + 2];
+        if (midLum < 95) {
+          const score = bot.area + top.area * 0.5 - dx * 2;
+          if (score > bestPairScore) {
+            bestPairScore = score;
+            bestStackLine = bot;
+          }
         }
       }
     }
   }
 
-  if (!bestBox) return null;
+  if (!bestStackLine) return null;
 
-  const boxX = zone.x + (bestBox.x0 / dw) * zone.w;
-  const boxY = zone.y + (bestBox.y0 / dh) * zone.h;
-  const boxW = ((bestBox.x1 - bestBox.x0 + 1) / dw) * zone.w;
-  const boxH = ((bestBox.y1 - bestBox.y0 + 1) / dh) * zone.h;
+  // Pad cleanly around the detected stack text line ("€2.77", "€0.80", "€1.32") so OCR has crisp margin!
+  const padX = Math.max(8, Math.round(bestStackLine.w * 0.25));
+  const padY = Math.max(4, Math.round(bestStackLine.h * 0.45));
+  const rx0 = Math.max(0, bestStackLine.x0 - padX);
+  const ry0 = Math.max(0, bestStackLine.y0 - padY);
+  const rx1 = Math.min(dw - 1, bestStackLine.x1 + padX);
+  const ry1 = Math.min(dh - 1, bestStackLine.y1 + padY);
 
-  // Stack sits in the bottom 45% of the nameplate (skipping player nickname in top half and avatar on side).
-  // Clamp height strictly so chat boxes or background text below cannot leak into the ROI!
-  const clampedH = Math.min(boxH * 0.44, 0.068);
-  // Note: PokerStars nameplates have the avatar circle on either the left side (Seat 1, 2, 0) or right side (Seat 4, 5).
-  // The text is centered inside the remaining 68% of the nameplate, so keep x inset 12% and width 76% (still inside nameplate!).
   return {
-    x: Number((boxX + boxW * 0.12).toFixed(4)),
-    y: Number((boxY + boxH * 0.52).toFixed(4)),
-    w: Number((boxW * 0.76).toFixed(4)),
-    h: Number(clampedH.toFixed(4)),
+    x: Number((zone.x + (rx0 / dw) * zone.w).toFixed(4)),
+    y: Number((zone.y + (ry0 / dh) * zone.h).toFixed(4)),
+    w: Number((((rx1 - rx0 + 1) / dw) * zone.w).toFixed(4)),
+    h: Number((Math.min(((ry1 - ry0 + 1) / dh) * zone.h, 0.055)).toFixed(4)),
   };
 }
 
@@ -473,34 +517,34 @@ export function autoAdaptRoisToFrame(
         seat: 0,
         search: {
           x: feltX + feltW * 0.34,
-          y: feltY + feltH * 0.66,
-          w: feltW * 0.36,
-          h: Math.min(1 - (feltY + feltH * 0.66), feltH * 0.40),
+          y: feltY + feltH * 0.68,
+          w: feltW * 0.34,
+          h: Math.min(1 - (feltY + feltH * 0.68), feltH * 0.30),
         },
-        fallbackStack: { x: feltX + feltW * 0.44, y: feltY + feltH * 0.85, w: feltW * 0.19, h: feltH * 0.09 },
-        bet: { x: feltX + feltW * 0.44, y: feltY + feltH * 0.65, w: feltW * 0.16, h: feltH * 0.085 },
+        fallbackStack: { x: feltX + feltW * 0.43, y: feltY + feltH * 0.85, w: feltW * 0.16, h: feltH * 0.065 },
+        bet: { x: feltX + feltW * 0.43, y: feltY + feltH * 0.65, w: feltW * 0.16, h: feltH * 0.085 },
       },
       {
         seat: 1,
         search: {
-          x: Math.max(0, feltX - feltW * 0.08),
-          y: feltY + feltH * 0.46,
-          w: feltW * 0.32,
+          x: Math.max(0, feltX - feltW * 0.10),
+          y: feltY + feltH * 0.48,
+          w: feltW * 0.34,
           h: feltH * 0.34,
         },
-        fallbackStack: { x: Math.max(0, feltX + feltW * 0.01), y: feltY + feltH * 0.61, w: feltW * 0.18, h: feltH * 0.09 },
-        bet: { x: feltX + feltW * 0.19, y: feltY + feltH * 0.56, w: feltW * 0.15, h: feltH * 0.085 },
+        fallbackStack: { x: Math.max(0, feltX + feltW * 0.02), y: feltY + feltH * 0.65, w: feltW * 0.16, h: feltH * 0.065 },
+        bet: { x: feltX + feltW * 0.14, y: feltY + feltH * 0.56, w: feltW * 0.13, h: feltH * 0.08 },
       },
       {
         seat: 2,
         search: {
-          x: Math.max(0, feltX - feltW * 0.08),
-          y: feltY + feltH * 0.06,
-          w: feltW * 0.32,
+          x: Math.max(0, feltX - feltW * 0.10),
+          y: feltY + feltH * 0.10,
+          w: feltW * 0.34,
           h: feltH * 0.34,
         },
-        fallbackStack: { x: Math.max(0, feltX + feltW * 0.01), y: feltY + feltH * 0.21, w: feltW * 0.18, h: feltH * 0.09 },
-        bet: { x: feltX + feltW * 0.19, y: feltY + feltH * 0.25, w: feltW * 0.15, h: feltH * 0.085 },
+        fallbackStack: { x: Math.max(0, feltX + feltW * 0.02), y: feltY + feltH * 0.25, w: feltW * 0.16, h: feltH * 0.065 },
+        bet: { x: feltX + feltW * 0.17, y: feltY + feltH * 0.25, w: feltW * 0.14, h: feltH * 0.08 },
       },
       {
         seat: 3,
@@ -510,37 +554,35 @@ export function autoAdaptRoisToFrame(
           w: feltW * 0.34,
           h: feltH * 0.34,
         },
-        fallbackStack: { x: feltX + feltW * 0.40, y: Math.max(0, feltY - feltH * 0.02), w: feltW * 0.19, h: feltH * 0.09 },
+        fallbackStack: { x: feltX + feltW * 0.40, y: Math.max(0, feltY + feltH * 0.02), w: feltW * 0.16, h: feltH * 0.065 },
         bet: { x: feltX + feltW * 0.42, y: feltY + feltH * 0.14, w: feltW * 0.16, h: feltH * 0.08 },
       },
       {
         seat: 4,
         search: {
           x: feltX + feltW * 0.72,
-          y: feltY + feltH * 0.06,
-          w: Math.min(1 - (feltX + feltW * 0.72), feltW * 0.34),
+          y: feltY + feltH * 0.10,
+          w: Math.min(1 - (feltX + feltW * 0.72), feltW * 0.36),
           h: feltH * 0.34,
         },
-        fallbackStack: { x: feltX + feltW * 0.78, y: feltY + feltH * 0.21, w: feltW * 0.18, h: feltH * 0.09 },
-        bet: { x: feltX + feltW * 0.64, y: feltY + feltH * 0.25, w: feltW * 0.15, h: feltH * 0.085 },
+        fallbackStack: { x: feltX + feltW * 0.78, y: feltY + feltH * 0.25, w: feltW * 0.16, h: feltH * 0.065 },
+        bet: { x: feltX + feltW * 0.66, y: feltY + feltH * 0.25, w: feltW * 0.14, h: feltH * 0.08 },
       },
       {
         seat: 5,
         search: {
           x: feltX + feltW * 0.72,
-          y: feltY + feltH * 0.46,
-          w: Math.min(1 - (feltX + feltW * 0.72), feltW * 0.34),
+          y: feltY + feltH * 0.48,
+          w: Math.min(1 - (feltX + feltW * 0.72), feltW * 0.36),
           h: feltH * 0.34,
         },
-        fallbackStack: { x: feltX + feltW * 0.78, y: feltY + feltH * 0.61, w: feltW * 0.18, h: feltH * 0.09 },
-        bet: { x: feltX + feltW * 0.64, y: feltY + feltH * 0.56, w: feltW * 0.15, h: feltH * 0.085 },
+        fallbackStack: { x: feltX + feltW * 0.78, y: feltY + feltH * 0.65, w: feltW * 0.16, h: feltH * 0.065 },
+        bet: { x: feltX + feltW * 0.69, y: feltY + feltH * 0.56, w: feltW * 0.13, h: feltH * 0.08 },
       },
     ];
 
     for (const sz of seatZones) {
       const detectedStack = detectNameplateStackBox(canvas, sz.search);
-      // If a player folded and their nameplate dimmed (detectedStack === null), preserve the previous seat stack ROI
-      // instead of jumping to fallbackStack!
       const prevStack = baseList.find((r) => r.id === `seat_${sz.seat}_stack`);
       const keepPrev = !detectedStack && prevStack && prevStack.w > 0.04;
       setRoi(
@@ -550,12 +592,12 @@ export function autoAdaptRoisToFrame(
       setRoi(`seat_${sz.seat}_bet`, sz.bet);
     }
 
-    // Pot sits cleanly in the upper-center of the felt ABOVE the board cards (covers "Pot: €0.07\nContributed: €0.02")
+    // Preflop Pot sits just above the flop area (`feltY + 0.24..0.36 * feltH`)
     setRoi('pot', {
-      x: feltX + feltW * 0.38,
-      y: feltY + feltH * 0.19,
-      w: feltW * 0.24,
-      h: feltH * 0.11,
+      x: feltX + feltW * 0.36,
+      y: feltY + feltH * 0.24,
+      w: feltW * 0.28,
+      h: feltH * 0.12,
     });
   }
 
@@ -600,16 +642,16 @@ export function autoAdaptRoisToFrame(
       const c2Start = ux0 + uw * Math.min(0.56, splitFrac + 0.015);
 
       setRoi('hero_1', {
-        x: ux0,
-        y: uy0,
-        w: Math.max(0.026, uw * (splitFrac - 0.008)),
-        h: uh,
+        x: Math.max(0, ux0 - 0.004),
+        y: Math.max(0, uy0 - 0.006),
+        w: Math.max(0.026, uw * (splitFrac - 0.008) + 0.004),
+        h: uh + 0.008,
       });
       setRoi('hero_2', {
         x: c2Start,
-        y: uy0,
-        w: Math.max(0.036, ux1 - c2Start),
-        h: uh,
+        y: Math.max(0, uy0 - 0.006),
+        w: Math.max(0.036, ux1 - c2Start + 0.004),
+        h: uh + 0.008,
       });
     }
   }
@@ -665,20 +707,22 @@ export function autoAdaptRoisToFrame(
       const target = adapted.find((r) => r.category === 'board_card' && r.cardIndex === idx);
       if (!target) continue;
       if (idx < boardRects.length) {
-        target.x = Number(boardRects[idx].x0.toFixed(4));
-        target.y = Number(boardRects[idx].y0.toFixed(4));
-        target.w = Number(boardRects[idx].w.toFixed(4));
-        target.h = Number(boardRects[idx].h.toFixed(4));
+        // Pad outward slightly (+0.004 left, +0.006 top) so rounded white corners / quantization never clip top of '4', '7', '10'!
+        target.x = Number(Math.max(0, boardRects[idx].x0 - 0.004).toFixed(4));
+        target.y = Number(Math.max(0, boardRects[idx].y0 - 0.006).toFixed(4));
+        target.w = Number((boardRects[idx].w + 0.006).toFixed(4));
+        target.h = Number((boardRects[idx].h + 0.010).toFixed(4));
       } else {
-        target.x = Number(Math.min(0.92, boardRects[0].x0 + stepX * idx).toFixed(4));
-        target.y = Number(avgY.toFixed(4));
-        target.w = Number(avgW.toFixed(4));
-        target.h = Number(avgH.toFixed(4));
+        target.x = Number(Math.max(0, Math.min(0.92, boardRects[0].x0 + stepX * idx - 0.004)).toFixed(4));
+        target.y = Number(Math.max(0, avgY - 0.006).toFixed(4));
+        target.w = Number((avgW + 0.006).toFixed(4));
+        target.h = Number((avgH + 0.010).toFixed(4));
       }
     }
 
-    const potH = Math.min(feltH * 0.12, Math.max(feltH * 0.08, avgH * 0.42));
-    const potTop = Math.max(feltY + feltH * 0.13, avgY - potH - feltH * 0.015);
+    // Pot sits immediately above the board cards ("Pot: €0.06\nContributed: €0" ends right at avgY - 0.005)
+    const potH = Math.min(feltH * 0.135, Math.max(feltH * 0.095, avgH * 0.46));
+    const potTop = Math.max(feltY + feltH * 0.14, avgY - potH + feltH * 0.008);
     setRoi('pot', {
       x: feltX + feltW * 0.36,
       y: potTop,

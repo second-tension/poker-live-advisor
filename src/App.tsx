@@ -36,7 +36,7 @@ import {
 
 type CaptureMode = 'screen' | 'simulator';
 
-export const ROI_STORAGE_KEY = 'poker_live_advisor_rois_v7';
+export const ROI_STORAGE_KEY = 'poker_live_advisor_rois_v8';
 const PRESETS_STORAGE_KEY = 'poker_live_advisor_presets_v1';
 const ACTIVE_PRESET_STORAGE_KEY = 'poker_live_advisor_active_preset_v1';
 
