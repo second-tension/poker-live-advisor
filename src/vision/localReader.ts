@@ -760,6 +760,20 @@ export async function readNumericRoi(
   if (!ctx) return null;
 
   const img = ctx.getImageData(0, 0, cropped.width, cropped.height);
+  // On seat_bet ROIs (green felt + white text + optional chip), require actual crisp white/bright pixels
+  // so green felt watermark text ("POKERSTARS", "Acamar VI") or empty felt returns null immediately without invoking OCR!
+  if (roi.category === 'seat_bet') {
+    let brightWhiteCount = 0;
+    const tot = img.width * img.height;
+    for (let i = 0; i < img.data.length; i += 4) {
+      const r = img.data[i];
+      const g = img.data[i + 1];
+      const b = img.data[i + 2];
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      if (sat < 45 && r >= 165 && g >= 165 && b >= 165) brightWhiteCount++;
+    }
+    if (brightWhiteCount < Math.max(8, tot * 0.004)) return null;
+  }
   const { mask, width, height, isInverted } = extractForegroundMask(img);
 
   // Check if there is actually foreground text (prevents reading empty space / chip icon artifacts as random digits)
@@ -873,8 +887,14 @@ export async function readNumericRoi(
     if (!hadDecimal && bbCount > 1500) return null;
     if (bbCount > 5000) return null;
   }
-  if (roi.category === 'pot' && parsed > 1000) return null;
-  return parsed;
+      const maxReasonable =
+        roi.category === 'seat_bet'
+          ? Math.max(50, bigBlind * 250)
+          : roi.category === 'pot'
+            ? Math.max(100, bigBlind * 500)
+            : Number.POSITIVE_INFINITY;
+      if (parsed > maxReasonable) return null;
+      return parsed;
 }
 
 /**

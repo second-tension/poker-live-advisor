@@ -126,12 +126,10 @@ export class ScreenTableReader {
     for (const r of cardAndPotRois) {
       if (r.category !== 'pot') cardRoiMap.set(r.id, r);
     }
-    // Whenever any board card changes or flop is already out, ensure Turn (idx 3) and River (idx 4) are checked
-    if (this.cachedBoardCards[2] !== null || cardAndPotRois.some((r) => r.category === 'board_card')) {
-      for (const r of rois) {
-        if (r.category === 'board_card' && (r.cardIndex === 3 || r.cardIndex === 4)) {
-          cardRoiMap.set(r.id, r);
-        }
+    // Always recheck hero_1..2 and board_1..5 with fast hasCardFace() every scan (<1ms) so cleared cards never stay frozen!
+    for (const r of rois) {
+      if (r.category === 'hero_card' || r.category === 'board_card') {
+        cardRoiMap.set(r.id, r);
       }
     }
     const cardRois = Array.from(cardRoiMap.values());
@@ -158,14 +156,24 @@ export class ScreenTableReader {
       }),
     );
 
-    // If Flop cleared (new hand), clear Turn, River, and previous action badges immediately
+    // If Flop cleared (new hand), clear Turn, River, Pot, Bets, and flashed actions immediately
+    const boardJustCleared =
+      this.cachedBoardCards[0] === null &&
+      this.cachedBoardCards[1] === null &&
+      this.cachedBoardCards[2] === null &&
+      (this.cachedBoardCards[3] !== null || this.cachedBoardCards[4] !== null);
     if (this.cachedBoardCards[0] === null && this.cachedBoardCards[1] === null && this.cachedBoardCards[2] === null) {
       this.cachedBoardCards[3] = null;
       this.cachedBoardCards[4] = null;
     }
+    if (boardJustCleared) {
+      this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
+      this.cachedBets = [0, 0, 0, 0, 0, 0];
+      this.cachedPot = null;
+    }
 
-    // Read any changed flashed nameplate action badges ("Check", "Call", "Bet", "Raise", "Fold", "All In")
-    for (const badge of changedActionBadges.slice(0, 3)) {
+    // Use tight, felt-relative ROIs and cap badge OCR to 1 changed seat per frame (so frame stays < 350ms!)
+    for (const badge of changedActionBadges.slice(0, 1)) {
       const act = await readSeatActionBadge(canvas, badge.zone);
       if (act) {
         this.cachedActions[badge.seatIndex] = act;
@@ -235,6 +243,15 @@ export class ScreenTableReader {
 
     const heroCards = this.cachedHeroCards.filter((c): c is Card => c !== null);
     const boardCards = this.cachedBoardCards.filter((c): c is Card => c !== null);
+
+    // Clear stale preflop/previous-street bets if pot is tiny or board just cleared
+    if (this.cachedPot !== null && this.cachedPot <= options.bigBlind * 2 && boardCards.length === 0) {
+      for (let i = 0; i < 6; i++) {
+        if ((this.cachedBets[i] ?? 0) > options.bigBlind * 5) {
+          this.cachedBets[i] = 0;
+        }
+      }
+    }
 
     const defaultStack = Number((options.bigBlind * 100).toFixed(2));
     const seats: SeatState[] = [];

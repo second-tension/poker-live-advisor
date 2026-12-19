@@ -179,7 +179,7 @@ export function App() {
         }
       }
 
-      if (forceFullScan || now - lastAutoAdaptAtRef.current > 1200) {
+      if (forceFullScan || adapted.detectedHeroCards > 0 || adapted.detectedBoardCards > 0 || now - lastAutoAdaptAtRef.current > 1000) {
         lastAutoAdaptAtRef.current = now;
         if (adapted.detectedHeroCards > 0 || adapted.detectedBoardCards > 0 || adapted.bounds.confidence >= 0.7) {
           const movedSignificantly = adapted.rois.some((nr, idx) => {
