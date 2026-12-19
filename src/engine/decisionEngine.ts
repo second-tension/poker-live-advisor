@@ -126,6 +126,13 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
   const activeOpponents = snapshot.seats.filter((s) => !s.isHero && s.inHand);
   const maxCurrentBet = Math.max(...snapshot.seats.map((s) => s.bet), 0);
   const heroBet = hero?.bet ?? 0;
+  // When PokerStars' bottom action bar is actively visible on Hero's turn, prefer its exact Check (0) or Call €X.XX amount!
+  const actionBarToCall =
+    snapshot.actionBar?.hasTurn
+      ? snapshot.actionBar.canCheck
+        ? 0
+        : snapshot.actionBar.callAmount
+      : null;
   // If an opponent flashed BET / RAISE / ALLIN on the current street, even before their exact bet chip amount is OCR'd,
   // treat `toCall` as at least 1 BB (or pot * 0.5 fallback if `maxCurrentBet === 0`) so Hero is NEVER wrongly told "CHECK (Free)" when facing a bet/raise!
   const activeBettingOpp = activeOpponents.find(
@@ -135,13 +142,16 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
       o.lastAction === 'allin',
   );
   const inferredOpponentBet =
-    maxCurrentBet <= heroBet && activeBettingOpp
+    actionBarToCall === null && maxCurrentBet <= heroBet && activeBettingOpp
       ? activeBettingOpp.lastAction === 'allin'
         ? Math.max(bb, activeBettingOpp.stack || snapshot.pot)
         : Math.max(bb, Number((snapshot.pot * 0.5).toFixed(2)))
       : 0;
   const effectiveMaxBet = Math.max(maxCurrentBet, inferredOpponentBet);
-  const toCall = Math.max(0, effectiveMaxBet - heroBet);
+  const toCall =
+    actionBarToCall !== null
+      ? Math.max(0, actionBarToCall)
+      : Math.max(0, effectiveMaxBet - heroBet);
   const potTotal = Math.max(bb * 1.5, snapshot.pot);
   const effectiveStack = Math.min(
     hero?.stack ?? 100 * bb,

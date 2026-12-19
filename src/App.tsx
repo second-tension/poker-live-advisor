@@ -10,7 +10,7 @@ import {
 } from './types/poker';
 import { HandStateMachine } from './engine/handStateMachine';
 import { DEFAULT_6MAX_ROIS } from './vision/roiPresets';
-import { autoAdaptRoisToFrame, detectActiveSeats } from './vision/autoLayoutDetector';
+import { autoAdaptRoisToFrame, detectActiveSeats, detectDealerSeatOnTable, detectTableBounds, TableBounds } from './vision/autoLayoutDetector';
 import { warmupOcrWorkers } from './vision/localReader';
 import { ScreenTableReader } from './vision/screenReader';
 import { PokerTableView } from './components/PokerTableView';
@@ -75,6 +75,7 @@ export function App() {
   const [loadedImageUrl, setLoadedImageUrl] = useState<string | null>(null);
   const [lastDiagnosticSummary, setLastDiagnosticSummary] = useState<string | null>(null);
   const lastAutoAdaptAtRef = useRef<number>(0);
+  const lastTableBoundsRef = useRef<TableBounds | null>(null);
   const roisRef = useRef<RoiBox[]>(rois);
   roisRef.current = rois;
   const dealerSeatRef = useRef(dealerSeat);
@@ -182,22 +183,37 @@ export function App() {
       let nextDealerSeat = dealerSeatRef.current;
 
       const now = Date.now();
-      const adapted = autoAdaptRoisToFrame(canvas, activeRois);
-      if (adapted.bounds.confidence >= 0.7) {
-        activeSeats = detectActiveSeats(canvas, adapted.bounds);
-        if (adapted.dealerSeat !== null && adapted.dealerSeat !== dealerSeatRef.current) {
-          nextDealerSeat = adapted.dealerSeat;
-          setDealerSeat(adapted.dealerSeat);
+      const quickBounds = detectTableBounds(canvas);
+      const prevBounds = lastTableBoundsRef.current;
+      const boundsShifted =
+        !prevBounds ||
+        Math.abs(quickBounds.feltX - prevBounds.feltX) > 0.015 ||
+        Math.abs(quickBounds.feltY - prevBounds.feltY) > 0.015 ||
+        Math.abs(quickBounds.feltW - prevBounds.feltW) > 0.02 ||
+        Math.abs(quickBounds.feltH - prevBounds.feltH) > 0.02;
+
+      let activeBounds = quickBounds;
+      let detectedHeroCards = 0;
+
+      if (quickBounds.confidence >= 0.7) {
+        activeSeats = detectActiveSeats(canvas, quickBounds);
+        const detDealer = detectDealerSeatOnTable(canvas, quickBounds);
+        if (detDealer !== null && detDealer !== dealerSeatRef.current) {
+          nextDealerSeat = detDealer;
+          setDealerSeat(detDealer);
         }
       }
 
-      if (
-        forceFullScan ||
-        adapted.detectedHeroCards > 0 ||
-        adapted.detectedBoardCards > 0 ||
-        now - lastAutoAdaptAtRef.current > 400
-      ) {
+      if (forceFullScan || boundsShifted || now - lastAutoAdaptAtRef.current > 1200) {
+        const adapted = autoAdaptRoisToFrame(canvas, activeRois);
+        activeBounds = adapted.bounds;
+        detectedHeroCards = adapted.detectedHeroCards;
         lastAutoAdaptAtRef.current = now;
+        lastTableBoundsRef.current = adapted.bounds;
+        if (adapted.bounds.confidence >= 0.7 && adapted.dealerSeat !== null && adapted.dealerSeat !== dealerSeatRef.current) {
+          nextDealerSeat = adapted.dealerSeat;
+          setDealerSeat(adapted.dealerSeat);
+        }
         if (adapted.detectedHeroCards > 0 || adapted.detectedBoardCards > 0 || adapted.bounds.confidence >= 0.7) {
           const movedSignificantly = adapted.rois.some((nr, idx) => {
             const prevR = activeRois[idx];
@@ -206,9 +222,16 @@ export function App() {
             return Math.abs(nr.x - prevR.x) > threshold || Math.abs(nr.y - prevR.y) > threshold;
           });
           if (movedSignificantly) {
+            const heroOrBoardMoved = adapted.rois.some((nr, idx) => {
+              if (nr.category !== 'hero_card' && nr.category !== 'board_card') return false;
+              const prevR = activeRois[idx];
+              return !prevR || Math.abs(nr.x - prevR.x) > 0.008 || Math.abs(nr.y - prevR.y) > 0.008;
+            });
             activeRois = adapted.rois;
             saveRois(adapted.rois);
-            forceDueToAdapt = true;
+            if (boundsShifted || heroOrBoardMoved) {
+              forceDueToAdapt = true;
+            }
           }
         }
       }
@@ -227,6 +250,14 @@ export function App() {
         ingestSnapshot(scanResult.snapshot);
         const heroTxt = scanResult.snapshot.heroCards.map((c) => c.rank + c.suit).join(' ') || '-';
         const boardTxt = scanResult.snapshot.boardCards.map((c) => c.rank + c.suit).join(' ') || '-';
+        const actBar = scanResult.snapshot.actionBar;
+        const barTxt = actBar
+          ? actBar.hasTurn
+            ? `TurnoHero[${actBar.labels.join(',') || 'attivo'}]`
+            : actBar.isBlack
+              ? 'BarraNera'
+              : 'Attesa'
+          : '-';
         const cardDbg = scanResult.cardDebugs
           .filter((d) => d.roiId.startsWith('hero'))
           .map((d) => {
@@ -235,10 +266,10 @@ export function App() {
           })
           .join(' | ');
         setLastDiagnosticSummary(
-          `Res=${w}x${h} | TableConf=${adapted.bounds.confidence.toFixed(2)} | HeroDet=${adapted.detectedHeroCards} | ${cardDbg || 'no hero debug'}`,
+          `Res=${w}x${h} | TableConf=${activeBounds.confidence.toFixed(2)} | HeroDet=${detectedHeroCards} | Bar=${barTxt} | ${cardDbg || 'no hero debug'}`,
         );
         setStatusMessage(
-          `Hero: ${heroTxt} | Board: ${boardTxt} | Pot: €${scanResult.snapshot.pot.toFixed(2)} (${scanResult.latencyMs}ms)`,
+          `Hero: ${heroTxt} | Board: ${boardTxt} | Pot: €${scanResult.snapshot.pot.toFixed(2)} | ${barTxt} (${scanResult.latencyMs}ms)`,
         );
       }
     },

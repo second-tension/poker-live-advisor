@@ -2,11 +2,14 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyPipShape,
   computeOtsuThreshold,
+  getActionBarZone,
   normalizeRankText,
   parseNumericText,
 } from '../vision/localReader';
 import { autoAdaptRoisToFrame, detectTableBounds } from '../vision/autoLayoutDetector';
 import { DEFAULT_6MAX_ROIS } from '../vision/roiPresets';
+import { generateOperationalAdvice } from '../engine/decisionEngine';
+import { TableSnapshot } from '../types/poker';
 
 function makeMockCanvas(width: number, height: number, drawFn: (ctx: CanvasRenderingContext2D) => void) {
   const pixels = new Uint8ClampedArray(width * height * 4);
@@ -120,5 +123,50 @@ describe('Local Vision Reader Helpers', () => {
 
     const adapted = autoAdaptRoisToFrame(mockCanvas, DEFAULT_6MAX_ROIS);
     expect(adapted.rois.length).toBe(DEFAULT_6MAX_ROIS.length);
+  });
+
+  it('computes bottom PokerStars action bar ROI below pot and uses actionBar toCall in decisionEngine', () => {
+    const potRoi = DEFAULT_6MAX_ROIS.find((r) => r.id === 'pot')!;
+    const zone = getActionBarZone(potRoi);
+    expect(zone.y).toBeGreaterThanOrEqual(0.75);
+    expect(zone.y + zone.h).toBeLessThanOrEqual(1.0);
+    expect(zone.w).toBeGreaterThanOrEqual(0.5);
+
+    const snapshot: TableSnapshot = {
+      timestamp: Date.now(),
+      handNumber: 1,
+      smallBlind: 0.01,
+      bigBlind: 0.02,
+      pot: 0.12,
+      heroCards: [
+        { rank: 'Q', suit: 's' },
+        { rank: 'J', suit: 's' },
+      ],
+      boardCards: [],
+      dealerSeat: 0,
+      seats: [
+        { seatIndex: 0, name: 'Hero', stack: 2.0, bet: 0.02, inHand: true, isHero: true, isDealer: false, isActiveTurn: true, hasActedThisStreet: false, position: 'BTN' },
+        { seatIndex: 1, name: 'Seat 2', stack: 2.0, bet: 0.02, inHand: true, isHero: false, isDealer: false, isActiveTurn: false, hasActedThisStreet: true, position: 'SB' },
+      ],
+      actionBar: {
+        hasTurn: true,
+        isBlack: false,
+        canFold: true,
+        canCheck: false,
+        callAmount: 0.08,
+        betAction: 'raise',
+        betAmount: 0.24,
+        labels: ['Fold', 'Call 0.08', 'Raise to 0.24'],
+      },
+      source: 'screen',
+    };
+
+    const advice = generateOperationalAdvice({
+      snapshot,
+      street: 'preflop',
+      actions: [],
+      opponentStats: new Map(),
+    });
+    expect(advice.potOddsPct).toBeCloseTo((0.08 / (0.12 + 0.08)) * 100, 1);
   });
 });

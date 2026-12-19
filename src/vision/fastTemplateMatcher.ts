@@ -66,7 +66,12 @@ function resampleMask(
   };
 }
 
-function renderGlyphTemplate(text: string, fontFamily: string): {
+function renderGlyphTemplate(
+  text: string,
+  fontFamily: string,
+  weight: 'bold' | 'normal' = 'bold',
+  angleDeg = 0,
+): {
   bitmap: Uint8Array;
   aspectRatio: number;
   fillRatio: number;
@@ -81,9 +86,19 @@ function renderGlyphTemplate(text: string, fontFamily: string): {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, 64, 64);
   ctx.fillStyle = '#000000';
-  ctx.font = `bold 44px ${fontFamily}`;
-  ctx.textBaseline = 'top';
-  ctx.fillText(text, 8, 8);
+  ctx.font = `${weight} 44px ${fontFamily}`;
+  if (angleDeg !== 0) {
+    ctx.save();
+    ctx.translate(32, 32);
+    ctx.rotate((angleDeg * Math.PI) / 180);
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'center';
+    ctx.fillText(text, 0, 0);
+    ctx.restore();
+  } else {
+    ctx.textBaseline = 'top';
+    ctx.fillText(text, 8, 8);
+  }
 
   const img = ctx.getImageData(0, 0, 64, 64);
   const mask = new Uint8Array(64 * 64);
@@ -118,13 +133,21 @@ function getTemplates(): RankTemplate[] {
   for (const rank of ALL_RANKS) {
     const label = rank === 'T' ? '10' : rank;
     for (const font of fonts) {
-      const res = renderGlyphTemplate(label, font);
+      const res = renderGlyphTemplate(label, font, 'bold', 0);
       if (res) {
         templates.push({ rank, ...res });
       }
     }
+    // Add rotated templates (-7 deg for Hero Card 1, +7 deg for Hero Card 2) + normal weight
+    for (const angle of [-7, 7]) {
+      const rotBold = renderGlyphTemplate(label, 'Arial, sans-serif', 'bold', angle);
+      if (rotBold) templates.push({ rank, ...rotBold });
+    }
+    const normRes = renderGlyphTemplate(label, 'Arial, sans-serif', 'normal', 0);
+    if (normRes) templates.push({ rank, ...normRes });
+
     if (rank === 'T') {
-      const tRes = renderGlyphTemplate('T', 'Arial, sans-serif');
+      const tRes = renderGlyphTemplate('T', 'Arial, sans-serif', 'bold', 0);
       if (tRes) templates.push({ rank: 'T', ...tRes });
     }
   }
@@ -235,9 +258,11 @@ function getDigitTemplates(): CharTemplate[] {
 
   for (const ch of chars) {
     for (const font of fonts) {
-      const res = renderGlyphTemplate(ch, font);
-      if (res) templates.push({ char: ch, ...res });
+      const resBold = renderGlyphTemplate(ch, font, 'bold', 0);
+      if (resBold) templates.push({ char: ch, ...resBold });
     }
+    const resNorm = renderGlyphTemplate(ch, 'Arial, sans-serif', 'normal', 0);
+    if (resNorm) templates.push({ char: ch, ...resNorm });
   }
   cachedDigitTemplates = templates;
   return templates;
@@ -245,7 +270,7 @@ function getDigitTemplates(): CharTemplate[] {
 
 /**
  * Zero-OCR sub-millisecond currency/amount reader for clean binarized PokerStars horizontal bands
- * (e.g. `€0.02`, `€0.54`, `€1.63`, `0.20`, `€2.06`).
+ * (e.g. `€0.02`, `€0.54`, `€1.63`, `0.20`, `€2.06`, `€1,50`).
  * Segments characters by vertical column projection, detects `.` / `,` dots by compact lower-half geometry,
  * matches digits `0-9` via template correlation, and returns `{ value, confidence }` or `null` if ambiguous
  * (falling back safely to Tesseract only when needed).
@@ -262,19 +287,29 @@ function getActionWordTemplates(): ActionWordTemplate[] {
   if (cachedActionWordTemplates) return cachedActionWordTemplates;
   const words: Array<{ key: ActionWordTemplate['key']; text: string }> = [
     { key: 'fold', text: 'Fold' },
+    { key: 'fold', text: 'FOLD' },
     { key: 'check', text: 'Check' },
+    { key: 'check', text: 'CHECK' },
     { key: 'call', text: 'Call' },
+    { key: 'call', text: 'CALL' },
     { key: 'bet', text: 'Bet' },
+    { key: 'bet', text: 'BET' },
     { key: 'raise', text: 'Raise to' },
+    { key: 'raise', text: 'Raise To' },
+    { key: 'raise', text: 'RAISE TO' },
     { key: 'raise', text: 'Raise' },
+    { key: 'raise', text: 'RAISE' },
     { key: 'allin', text: 'All In' },
+    { key: 'allin', text: 'ALL IN' },
     { key: 'allin', text: 'All-In' },
   ];
   const res: ActionWordTemplate[] = [];
   for (const w of words) {
     for (const font of ['Arial, sans-serif', 'Verdana, sans-serif']) {
-      const tpl = renderGlyphTemplate(w.text, font);
+      const tpl = renderGlyphTemplate(w.text, font, 'bold', 0);
       if (tpl) res.push({ key: w.key, bitmap: tpl.bitmap, aspectRatio: tpl.aspectRatio });
+      const tplNorm = renderGlyphTemplate(w.text, font, 'normal', 0);
+      if (tplNorm) res.push({ key: w.key, bitmap: tplNorm.bitmap, aspectRatio: tplNorm.aspectRatio });
     }
   }
   cachedActionWordTemplates = res;
@@ -374,14 +409,7 @@ export function matchNumericBandFast(
   }
 
   // Segment `numericBand` into characters and support optional leading `€`/`$`/`£`:
-  // Notice `€0.94` or `€0.40` had `segs[0] = '€'`. Previously `bestScore < 0.72` skipped `€` ONLY if `segs.length >= 4`,
-  // OR if `€` scored `< 0.72` as `'E'`/`'6'` or `segs[0]` had `bestScore >= 0.72`? Wait: what if `segs[0]` (`€`) scored `0.73` vs `6` or `.` wasn't caught (`sw > bh * 0.40`)?
-  // Let's also check: on `€0.94` at `scale = 4`, `0` and `.` or `€`!
-  // Let's make `matchNumericBandFast` handle:
-  // 1) Leading currency symbol (`€`/`$`/`£`): check `segs[0]` — if `segs.length >= 4` AND (`bestScore < 0.78` OR `segs[1]` is `'0'` followed by a dot `segs[2]`!), strip `segs[0]` whenever `segs[0]` has left-open C-shape + crossbar OR lower score than digits!
-  // 2) Dot threshold: `relTop >= 0.50 && relH <= 0.48 && sw <= Math.max(6, Math.round(bh * 0.48))`!
-  // 3) Also match `Pot: €0.94` / `Raise to €1.63`: in `isolateRightmostNumericWord`, `€0.94` is already isolated!
-  // 4) Accept `confidence >= 68` (`bestScore >= 0.65`) when the resulting string matches `/^\d+\.\d{2}$/`!
+  // Handle tightly kerned or slightly touching currency symbols by checking both standard and €-stripped paths.
   if (segs.length === 0 || segs.length > 10) return null;
 
   const isDotSeg = (s: { x0: number; x1: number; y0: number; y1: number }) => {
@@ -396,6 +424,52 @@ export function matchNumericBandFast(
   let startIdx = 0;
   if (segs.length >= 4 && !isDotSeg(segs[0]) && !isDotSeg(segs[1]) && isDotSeg(segs[2])) {
     startIdx = 1;
+  } else if (segs.length >= 4 && !isDotSeg(segs[0]) && !isDotSeg(segs[1]) && !isDotSeg(segs[2]) && isDotSeg(segs[3])) {
+    // Handles two-digit integer + decimal like `€12.50` -> segs = [€, 1, 2, ., 5, 0]
+    const s0Sample = resampleMask(mask, maskWidth, segs[0]);
+    let s0Best = 0;
+    for (const tpl of templates) {
+      let intersection = 0;
+      let union = 0;
+      for (let i = 0; i < s0Sample.bitmap.length; i++) {
+        if (s0Sample.bitmap[i] && tpl.bitmap[i]) intersection++;
+        if (s0Sample.bitmap[i] || tpl.bitmap[i]) union++;
+      }
+      const iou = union > 0 ? intersection / union : 0;
+      if (iou > s0Best) s0Best = iou;
+    }
+    if (s0Best < 0.72) startIdx = 1;
+  } else if (segs.length >= 2 && !isDotSeg(segs[0])) {
+    // Also detect leading currency glyph on integer amounts like `€2`, `€15`, `$10`
+    const s0w = segs[0].x1 - segs[0].x0 + 1;
+    const s0h = segs[0].y1 - segs[0].y0 + 1;
+    let rightOpenEmpty = 0;
+    let rightCheckTot = 0;
+    const midY0 = segs[0].y0 + Math.floor(s0h * 0.25);
+    const midY1 = segs[0].y0 + Math.floor(s0h * 0.75);
+    for (let y = midY0; y <= midY1; y++) {
+      for (let x = segs[0].x0 + Math.floor(s0w * 0.65); x <= segs[0].x1; x++) {
+        rightCheckTot++;
+        if (!mask[y * maskWidth + x]) rightOpenEmpty++;
+      }
+    }
+    const rightOpenRatio = rightCheckTot > 0 ? rightOpenEmpty / rightCheckTot : 0;
+    // '€' has open right side and lower template score than digits
+    if (rightOpenRatio > 0.72) {
+      const s0Sample = resampleMask(mask, maskWidth, segs[0]);
+      let s0Best = 0;
+      for (const tpl of templates) {
+        let intersection = 0;
+        let union = 0;
+        for (let i = 0; i < s0Sample.bitmap.length; i++) {
+          if (s0Sample.bitmap[i] && tpl.bitmap[i]) intersection++;
+          if (s0Sample.bitmap[i] || tpl.bitmap[i]) union++;
+        }
+        const iou = union > 0 ? intersection / union : 0;
+        if (iou > s0Best) s0Best = iou;
+      }
+      if (s0Best < 0.68) startIdx = 1;
+    }
   }
 
   let out = '';
@@ -442,11 +516,11 @@ export function matchNumericBandFast(
       }
     }
 
-    if (idx === 0 && segs.length >= 4 && bestScore < 0.78) {
+    if (idx === startIdx && segs.length - startIdx >= 4 && bestScore < 0.78) {
       continue;
     }
 
-    if (bestScore < 0.70) {
+    if (bestScore < 0.65) {
       return null;
     }
 
@@ -493,4 +567,72 @@ export function matchNumericBandFast(
     confidence: Math.round(minCharScore * 100),
     raw: out,
   };
+}
+
+export interface SuitTemplate {
+  suit: 's' | 'h' | 'd' | 'c';
+  bitmap: Uint8Array;
+  aspectRatio: number;
+}
+
+let cachedSuitTemplates: SuitTemplate[] | null = null;
+
+function getSuitTemplates(): SuitTemplate[] {
+  if (cachedSuitTemplates) return cachedSuitTemplates;
+  const glyphs: Array<{ suit: 's' | 'h' | 'd' | 'c'; text: string }> = [
+    { suit: 's', text: '♠' },
+    { suit: 'h', text: '♥' },
+    { suit: 'd', text: '♦' },
+    { suit: 'c', text: '♣' },
+  ];
+  const res: SuitTemplate[] = [];
+  for (const g of glyphs) {
+    for (const font of ['Arial, sans-serif', 'Verdana, sans-serif']) {
+      for (const angle of [0, -7, 7]) {
+        const tpl = renderGlyphTemplate(g.text, font, 'normal', angle);
+        if (tpl) res.push({ suit: g.suit, bitmap: tpl.bitmap, aspectRatio: tpl.aspectRatio });
+      }
+    }
+  }
+  cachedSuitTemplates = res;
+  return res;
+}
+
+export function matchSuitFast(
+  mask: Uint8Array,
+  maskWidth: number,
+  box: { x0: number; y0: number; x1: number; y1: number },
+  colorFamily: 'red' | 'black',
+): { suit: 's' | 'h' | 'd' | 'c'; score: number } | null {
+  const templates = getSuitTemplates().filter((t) =>
+    colorFamily === 'red' ? t.suit === 'h' || t.suit === 'd' : t.suit === 's' || t.suit === 'c',
+  );
+  if (templates.length === 0) return null;
+  const sample = resampleMask(mask, maskWidth, box);
+  let bestSuit: 's' | 'h' | 'd' | 'c' | null = null;
+  let bestScore = 0;
+
+  for (const tpl of templates) {
+    let intersection = 0;
+    let union = 0;
+    let exactMatch = 0;
+    const len = sample.bitmap.length;
+    for (let i = 0; i < len; i++) {
+      const a = sample.bitmap[i];
+      const b = tpl.bitmap[i];
+      if (a && b) intersection++;
+      if (a || b) union++;
+      if (a === b) exactMatch++;
+    }
+    const iou = union > 0 ? intersection / union : 0;
+    const acc = exactMatch / len;
+    const arPenalty = Math.min(0.20, Math.abs(sample.aspectRatio - tpl.aspectRatio) * 0.16);
+    const score = iou * 0.65 + acc * 0.35 - arPenalty;
+    if (score > bestScore) {
+      bestScore = score;
+      bestSuit = tpl.suit;
+    }
+  }
+
+  return bestSuit ? { suit: bestSuit, score: Number(bestScore.toFixed(3)) } : null;
 }

@@ -1,7 +1,8 @@
-import { Card, Position6Max, RoiBox, SeatState, TableSnapshot } from '../types/poker';
+import { Card, HeroActionBarState, Position6Max, RoiBox, SeatState, TableSnapshot } from '../types/poker';
 import {
   CardReadDebug,
   computeRegionDiff,
+  getActionBarZone,
   hasCardFace,
   readCardRoiWithDebug,
   readNumericRoi,
@@ -36,6 +37,16 @@ export class ScreenTableReader {
   ];
   private cachedCardDebugs = new Map<string, CardReadDebug>();
   private lastDealerSeat: number | null = null;
+  private cachedActionBar: HeroActionBarState = {
+    hasTurn: false,
+    isBlack: true,
+    canFold: false,
+    canCheck: false,
+    callAmount: null,
+    betAction: null,
+    betAmount: null,
+    labels: [],
+  };
 
   public resetCache(): void {
     this.prevImageData = null;
@@ -48,6 +59,16 @@ export class ScreenTableReader {
     this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
     this.cachedCardDebugs.clear();
     this.lastDealerSeat = null;
+    this.cachedActionBar = {
+      hasTurn: false,
+      isBlack: true,
+      canFold: false,
+      canCheck: false,
+      callAmount: null,
+      betAction: null,
+      betAmount: null,
+      labels: [],
+    };
   }
 
   public async scanFrame(
@@ -115,6 +136,12 @@ export class ScreenTableReader {
       options.activeSeats !== undefined &&
       options.activeSeats.some((v, idx) => v !== this.cachedInHand[idx]);
 
+    const potRoiForZone = rois.find((r) => r.category === 'pot');
+    const actionBarZone = potRoiForZone ? getActionBarZone(potRoiForZone) : null;
+    const actionBarChanged =
+      actionBarZone !== null &&
+      (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, actionBarZone) >= 0.008);
+
     this.prevImageData = currImageData;
 
     if (
@@ -122,6 +149,7 @@ export class ScreenTableReader {
       changedActionBadges.length === 0 &&
       clearedCardRois.length === 0 &&
       !activeSeatChanged &&
+      !actionBarChanged &&
       !options.forceFullScan
     ) {
       return null;
@@ -164,28 +192,102 @@ export class ScreenTableReader {
     }
     const cardRois = Array.from(cardRoiMap.values());
 
-    // Clear trailing board cards only if empty; run card reads concurrently
-    await Promise.all(
-      cardRois.map(async (roi) => {
-        if (roi.category === 'hero_card' && roi.cardIndex !== undefined) {
-          const dbg = await readCardRoiWithDebug(canvas, roi, options.fourColorDeck);
-          this.cachedCardDebugs.set(roi.id, dbg);
-          if (!dbg.hasCard) {
-            this.cachedHeroCards[roi.cardIndex] = null;
-          } else if (dbg.detectedCard) {
-            this.cachedHeroCards[roi.cardIndex] = dbg.detectedCard;
-          }
-        } else if (roi.category === 'board_card' && roi.cardIndex !== undefined) {
-          const dbg = await readCardRoiWithDebug(canvas, roi, options.fourColorDeck);
-          this.cachedCardDebugs.set(roi.id, dbg);
-          if (!dbg.hasCard) {
-            this.cachedBoardCards[roi.cardIndex] = null;
-          } else if (dbg.detectedCard) {
-            this.cachedBoardCards[roi.cardIndex] = dbg.detectedCard;
-          }
+    const potShouldRead =
+      Boolean(potRoi) &&
+      (changedRois.some((r) => r.category === 'pot' || r.category === 'board_card' || r.category === 'seat_bet') ||
+        options.forceFullScan ||
+        this.cachedPot === null);
+
+    // Check if the hand or street changed (board cleared, dealer moved, or Turn/River appeared) -> clear stale bets and rescan all active seat_bet ROIs!
+    const boardJustChanged = changedRois.some((r) => r.category === 'board_card');
+    const dealerChanged =
+      this.lastDealerSeat !== null && this.lastDealerSeat !== options.dealerSeat;
+    this.lastDealerSeat = options.dealerSeat;
+    if (boardJustChanged || dealerChanged) {
+      this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
+      for (let i = 0; i < 6; i++) {
+        if (!seatRois.some((sr) => sr.category === 'seat_bet' && sr.seatIndex === i)) {
+          this.cachedBets[i] = 0;
         }
-      }),
-    );
+      }
+    }
+
+    const stackRois = seatRois.filter((r) => r.category === 'seat_stack');
+    const unreadStacks = stackRois.filter((r) => r.seatIndex !== undefined && this.cachedStacks[r.seatIndex] === null);
+    const orderedStacks = options.forceFullScan
+      ? stackRois
+      : unreadStacks.length > 0
+        ? unreadStacks
+        : stackRois.slice(0, 6);
+
+    const betRoiMap = new Map<string, RoiBox>();
+    const baseBetRois =
+      boardJustChanged || dealerChanged
+        ? rois.filter((r) => r.category === 'seat_bet' && (this.cachedInHand[r.seatIndex ?? 0] || seatRois.some((sr) => sr.id === r.id)))
+        : seatRois.filter((r) => r.category === 'seat_bet');
+    for (const r of baseBetRois) betRoiMap.set(r.id, r);
+    for (const r of rois) {
+      if (
+        r.category === 'seat_bet' &&
+        r.seatIndex !== undefined &&
+        seatRois.some((sr) => sr.category === 'seat_stack' && sr.seatIndex === r.seatIndex)
+      ) {
+        betRoiMap.set(r.id, r);
+      }
+    }
+    const betRois = Array.from(betRoiMap.values());
+
+    // Run cards, action bar, opponent badges, pot, dirty bets, and stacks in a single parallel batch!
+    const [, actionBarInfo, badgeResults, potReadVal, betResults, stackResults] = await Promise.all([
+      Promise.all(
+        cardRois.map(async (roi) => {
+          if (roi.category === 'hero_card' && roi.cardIndex !== undefined) {
+            const dbg = await readCardRoiWithDebug(canvas, roi, options.fourColorDeck);
+            this.cachedCardDebugs.set(roi.id, dbg);
+            if (!dbg.hasCard) {
+              this.cachedHeroCards[roi.cardIndex] = null;
+            } else if (dbg.detectedCard) {
+              this.cachedHeroCards[roi.cardIndex] = dbg.detectedCard;
+            }
+          } else if (roi.category === 'board_card' && roi.cardIndex !== undefined) {
+            const dbg = await readCardRoiWithDebug(canvas, roi, options.fourColorDeck);
+            this.cachedCardDebugs.set(roi.id, dbg);
+            if (!dbg.hasCard) {
+              this.cachedBoardCards[roi.cardIndex] = null;
+            } else if (dbg.detectedCard) {
+              this.cachedBoardCards[roi.cardIndex] = dbg.detectedCard;
+            }
+          }
+        }),
+      ),
+      potRoi && (actionBarChanged || options.forceFullScan)
+        ? readPokerStarsActionBar(canvas, potRoi)
+        : Promise.resolve({
+            hasTurn: this.cachedActionBar.hasTurn,
+            toCall: this.cachedActionBar.canCheck ? 0 : this.cachedActionBar.callAmount,
+            actionBar: this.cachedActionBar,
+          }),
+      Promise.all(
+        changedActionBadges.slice(0, 4).map(async (badge) => ({
+          seatIndex: badge.seatIndex,
+          act: await readSeatActionBadge(canvas, badge.zone),
+        })),
+      ),
+      potRoi && potShouldRead ? readNumericRoi(canvas, potRoi, options.bigBlind) : Promise.resolve(null),
+      Promise.all(
+        betRois.map(async (roi) => ({
+          seatIndex: roi.seatIndex,
+          val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, roi, options.bigBlind) : null,
+        })),
+      ),
+      Promise.all(
+        orderedStacks.map(async (roi) => ({
+          seatIndex: roi.seatIndex,
+          val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, roi, options.bigBlind) : null,
+        })),
+      ),
+    ]);
+    this.cachedActionBar = actionBarInfo.actionBar;
 
     // If Flop cleared (new hand), clear Turn, River, Pot, Bets, and flashed actions immediately
     const boardJustCleared =
@@ -203,25 +305,6 @@ export class ScreenTableReader {
       this.cachedPot = null;
     }
 
-    const potShouldRead =
-      Boolean(potRoi) &&
-      (changedRois.some((r) => r.category === 'pot' || r.category === 'board_card' || r.category === 'seat_bet') ||
-        options.forceFullScan ||
-        this.cachedPot === null);
-
-    const [actionBarInfo, badgeResults, potReadVal] = await Promise.all([
-      potRoi && (changedRois.length > 0 || changedActionBadges.length > 0 || options.forceFullScan)
-        ? readPokerStarsActionBar(canvas, potRoi)
-        : Promise.resolve({ hasTurn: false, toCall: null as number | null }),
-      Promise.all(
-        changedActionBadges.slice(0, 4).map(async (badge) => ({
-          seatIndex: badge.seatIndex,
-          act: await readSeatActionBadge(canvas, badge.zone),
-        })),
-      ),
-      potRoi && potShouldRead ? readNumericRoi(canvas, potRoi, options.bigBlind) : Promise.resolve(null),
-    ]);
-
     const badgeUpdatedSeats = new Set<number>();
     for (const br of badgeResults) {
       if (br.act) {
@@ -232,81 +315,38 @@ export class ScreenTableReader {
         }
       }
     }
-    if (potReadVal !== null) this.cachedPot = potReadVal;
+    if (potReadVal !== null && !boardJustCleared) this.cachedPot = potReadVal;
 
-    if (options.forceFullScan) {
-      const ctx2 = canvas.getContext('2d', { willReadFrequently: true });
-      if (ctx2) {
-        this.prevImageData = ctx2.getImageData(0, 0, canvas.width, canvas.height);
-      }
-    }
-
-    // Check if the hand or street changed (board cleared, dealer moved, or Turn/River appeared) -> clear stale bets and rescan all active seat_bet ROIs!
-    const boardJustChanged = changedRois.some((r) => r.category === 'board_card');
-    const dealerChanged =
-      this.lastDealerSeat !== null && this.lastDealerSeat !== options.dealerSeat;
-    this.lastDealerSeat = options.dealerSeat;
-    if (boardJustChanged || dealerChanged) {
-      this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
-    }
-
-    // Read ONLY dirty bets (never re-scan all 6 seat_bets just because `pot` changed!).
-    // When board/dealer changed (new street/hand), clear stale street bets immediately without blocking on empty felt ROIs.
-    if (boardJustChanged || dealerChanged) {
-      for (let i = 0; i < 6; i++) {
-        if (!seatRois.some((sr) => sr.category === 'seat_bet' && sr.seatIndex === i)) {
-          this.cachedBets[i] = 0;
-        }
-      }
-    }
-    const betRoiMap = new Map<string, RoiBox>();
-    const baseBetRois =
-      boardJustChanged || dealerChanged
-        ? rois.filter((r) => r.category === 'seat_bet' && (this.cachedInHand[r.seatIndex ?? 0] || seatRois.some((sr) => sr.id === r.id)))
-        : seatRois.filter((r) => r.category === 'seat_bet');
-    for (const r of baseBetRois) betRoiMap.set(r.id, r);
-    // Whenever a seat's stack changed or its action badge flashed Bet/Raise/Call/All-In, force-scan its seat_bet ROI too!
-    for (const r of rois) {
-      if (
-        r.category === 'seat_bet' &&
-        r.seatIndex !== undefined &&
-        (badgeUpdatedSeats.has(r.seatIndex) ||
-          seatRois.some((sr) => sr.category === 'seat_stack' && sr.seatIndex === r.seatIndex))
-      ) {
-        betRoiMap.set(r.id, r);
-      }
-    }
-    const betRois = Array.from(betRoiMap.values());
-    const stackRois = seatRois.filter((r) => r.category === 'seat_stack');
-
-  // Read all dirty bet ROIs and stack ROIs in parallel (fast template matcher resolves most in <1ms; Tesseract handles any fallback)
-    const betResults = await Promise.all(
-      betRois.map(async (roi) => ({
-        seatIndex: roi.seatIndex,
-        val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, roi, options.bigBlind) : null,
-      })),
-    );
     for (const r of betResults) {
       if (r.seatIndex !== undefined) {
         this.cachedBets[r.seatIndex] = r.val ?? 0;
       }
     }
-
-    const unreadStacks = stackRois.filter((r) => r.seatIndex !== undefined && this.cachedStacks[r.seatIndex] === null);
-    const orderedStacks = options.forceFullScan
-      ? stackRois
-      : unreadStacks.length > 0
-        ? unreadStacks
-        : stackRois.slice(0, 6);
-    const stackResults = await Promise.all(
-      orderedStacks.map(async (roi) => ({
-        seatIndex: roi.seatIndex,
-        val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, roi, options.bigBlind) : null,
-      })),
-    );
     for (const r of stackResults) {
       if (r.seatIndex !== undefined && r.val !== null) {
         this.cachedStacks[r.seatIndex] = r.val;
+      }
+    }
+
+    // If an action badge newly flashed Bet/Raise/Call/All-In on a seat whose bet wasn't already scanned, scan just that seat_bet ROI now
+    const extraBadgeBetRois = rois.filter(
+      (r) =>
+        r.category === 'seat_bet' &&
+        r.seatIndex !== undefined &&
+        badgeUpdatedSeats.has(r.seatIndex) &&
+        !betRoiMap.has(r.id),
+    );
+    if (extraBadgeBetRois.length > 0) {
+      const extraBetResults = await Promise.all(
+        extraBadgeBetRois.map(async (roi) => ({
+          seatIndex: roi.seatIndex,
+          val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, roi, options.bigBlind) : null,
+        })),
+      );
+      for (const r of extraBetResults) {
+        if (r.seatIndex !== undefined) {
+          this.cachedBets[r.seatIndex] = r.val ?? 0;
+        }
       }
     }
 
@@ -371,7 +411,7 @@ export class ScreenTableReader {
         inHand: isSeatInHand,
         isHero: i === 0,
         isDealer: i === options.dealerSeat,
-        isActiveTurn: i === 0,
+        isActiveTurn: i === 0 ? actionBarInfo.hasTurn : false,
         hasActedThisStreet: betVal > 0 || act === 'check' || act === 'call' || act === 'raise' || act === 'bet' || act === 'allin',
         lastAction: act,
         position,
@@ -416,6 +456,7 @@ export class ScreenTableReader {
       boardCards,
       dealerSeat: options.dealerSeat,
       seats,
+      actionBar: actionBarInfo.actionBar,
       source: 'screen',
     };
 

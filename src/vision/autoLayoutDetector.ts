@@ -936,8 +936,8 @@ export function autoAdaptRoisToFrame(
     }
 
     // Pot sits immediately above the board cards ("Pot: €0.06\nContributed: €0" ends right at avgY - 0.004)
-    const potH = Math.min(feltH * 0.16, Math.max(feltH * 0.11, avgH * 0.54));
-    const potTop = Math.max(feltY + feltH * 0.14, avgY - potH);
+    const potH = Math.min(feltH * 0.18, Math.max(feltH * 0.12, avgH * 0.56));
+    const potTop = Math.max(feltY + feltH * 0.12, avgY - potH - 0.015);
     setRoi('pot', {
       x: feltX + feltW * 0.36,
       y: potTop,

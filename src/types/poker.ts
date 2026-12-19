@@ -54,6 +54,17 @@ export interface OpponentStats {
   profileTag: 'Unknown' | 'Nit' | 'TAG' | 'LAG' | 'Calling Station' | 'Maniac';
 }
 
+export interface HeroActionBarState {
+  hasTurn: boolean;
+  isBlack: boolean;
+  canFold: boolean;
+  canCheck: boolean;
+  callAmount: number | null;
+  betAction: 'bet' | 'raise' | 'allin' | null;
+  betAmount: number | null;
+  labels: string[];
+}
+
 export interface TableSnapshot {
   timestamp: number;
   handNumber: number;
@@ -64,6 +75,7 @@ export interface TableSnapshot {
   boardCards: Card[];
   dealerSeat: number;
   seats: SeatState[];
+  actionBar?: HeroActionBarState;
   source: 'screen' | 'simulator' | 'manual';
 }
 

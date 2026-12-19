@@ -71,6 +71,41 @@ export const PokerTableView: React.FC<PokerTableViewProps> = ({
             />
           ))}
         </div>
+
+        {/* Bottom PokerStars Action Bar Status */}
+        {snapshot?.source === 'screen' && snapshot.actionBar && (
+          <div className="mt-2 flex items-center gap-1.5 text-[10px]">
+            {!snapshot.actionBar.hasTurn ? (
+              <span className="px-2 py-0.5 rounded bg-slate-950/80 border border-slate-800 text-slate-400">
+                {snapshot.actionBar.isBlack ? 'Attesa turno Hero (barra nera)' : 'In attesa turno Hero'}
+              </span>
+            ) : (
+              <>
+                {snapshot.actionBar.canFold && (
+                  <span className="px-2 py-0.5 rounded bg-rose-950/80 border border-rose-500/40 text-rose-200 font-semibold">
+                    Fold
+                  </span>
+                )}
+                {snapshot.actionBar.canCheck && (
+                  <span className="px-2 py-0.5 rounded bg-rose-950/80 border border-rose-500/40 text-rose-200 font-semibold">
+                    Check
+                  </span>
+                )}
+                {snapshot.actionBar.callAmount !== null && (
+                  <span className="px-2 py-0.5 rounded bg-rose-950/80 border border-rose-500/40 text-rose-200 font-semibold">
+                    Call €{snapshot.actionBar.callAmount.toFixed(2)}
+                  </span>
+                )}
+                {snapshot.actionBar.betAction && (
+                  <span className="px-2 py-0.5 rounded bg-rose-950/80 border border-rose-500/40 text-rose-200 font-semibold uppercase">
+                    {snapshot.actionBar.betAction}
+                    {snapshot.actionBar.betAmount !== null ? ` €${snapshot.actionBar.betAmount.toFixed(2)}` : ''}
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 6 Seats */}
