@@ -6,9 +6,10 @@ interface AdvicePanelProps {
   advice: OperationalAdvice | null;
   street: Street;
   handNumber: number;
+  heroHasTurn?: boolean;
 }
 
-export const AdvicePanel: React.FC<AdvicePanelProps> = ({ advice, street, handNumber }) => {
+export const AdvicePanel: React.FC<AdvicePanelProps> = ({ advice, street, handNumber, heroHasTurn }) => {
   if (!advice) {
     return (
       <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-6 flex flex-col items-center justify-center text-center min-h-[260px]">
@@ -58,6 +59,17 @@ export const AdvicePanel: React.FC<AdvicePanelProps> = ({ advice, street, handNu
           <span className="text-xs font-medium px-2.5 py-1 rounded-full bg-slate-800/80 text-slate-300">
             {advice.potType}
           </span>
+          {heroHasTurn !== undefined && (
+            <span
+              className={`text-xs font-bold uppercase tracking-wider px-2.5 py-1 rounded-full border ${
+                heroHasTurn
+                  ? 'bg-rose-500/20 text-rose-300 border-rose-500/50 animate-pulse'
+                  : 'bg-slate-900 text-slate-400 border-slate-700'
+              }`}
+            >
+              {heroHasTurn ? 'TUO TURNO' : 'Attesa turno'}
+            </span>
+          )}
         </div>
         <div className="text-xs flex items-center gap-1.5">
           <Shield className="w-3.5 h-3.5 text-slate-400" />
@@ -109,10 +121,12 @@ export const AdvicePanel: React.FC<AdvicePanelProps> = ({ advice, street, handNu
           <div className="text-[11px] text-slate-400 uppercase tracking-wide">EV Stimato</div>
           <div
             className={`text-lg font-bold mt-0.5 ${
-              advice.evEstimateBB >= 0 ? 'text-emerald-400' : 'text-rose-400'
+              (advice.evEstimateEur ?? advice.evEstimateBB) >= 0 ? 'text-emerald-400' : 'text-rose-400'
             }`}
           >
-            {advice.evEstimateBB >= 0 ? `+${advice.evEstimateBB}` : advice.evEstimateBB} BB
+            {advice.evEstimateEur !== undefined
+              ? `${advice.evEstimateEur >= 0 ? '+' : '-'}€${Math.abs(advice.evEstimateEur).toFixed(2)}`
+              : `${advice.evEstimateBB >= 0 ? `+${advice.evEstimateBB}` : advice.evEstimateBB} BB`}
           </div>
         </div>
       </div>

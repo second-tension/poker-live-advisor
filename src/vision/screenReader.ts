@@ -83,6 +83,7 @@ export class ScreenTableReader {
       activeSeats?: boolean[];
       forceFullScan?: boolean;
       diffThreshold?: number;
+      tableBounds?: { feltX: number; feltY: number; feltW: number; feltH: number; confidence: number };
     },
   ): Promise<ScreenReadResult | null> {
     const start = performance.now();
@@ -137,10 +138,10 @@ export class ScreenTableReader {
       options.activeSeats.some((v, idx) => v !== this.cachedInHand[idx]);
 
     const potRoiForZone = rois.find((r) => r.category === 'pot');
-    const actionBarZone = potRoiForZone ? getActionBarZone(potRoiForZone) : null;
+    const actionBarZone = potRoiForZone ? getActionBarZone(potRoiForZone, options.tableBounds) : null;
     const actionBarChanged =
       actionBarZone !== null &&
-      (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, actionBarZone) >= 0.008);
+      (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, actionBarZone) >= 0.004);
 
     this.prevImageData = currImageData;
 
@@ -222,11 +223,12 @@ export class ScreenTableReader {
 
     const stackRois = seatRois.filter((r) => r.category === 'seat_stack');
     const unreadStacks = stackRois.filter((r) => r.seatIndex !== undefined && this.cachedStacks[r.seatIndex] === null);
+    // Limit stack OCR to max 2 changed/unread stacks per frame so Hero cards + ActionBar + Pot + Bets never wait on 6 stacks!
     const orderedStacks = options.forceFullScan
-      ? stackRois
+      ? stackRois.slice(0, 2)
       : unreadStacks.length > 0
-        ? unreadStacks
-        : stackRois.slice(0, 6);
+        ? unreadStacks.slice(0, 2)
+        : stackRois.slice(0, 2);
 
     const betRoiMap = new Map<string, RoiBox>();
     const baseBetRois =
@@ -269,7 +271,7 @@ export class ScreenTableReader {
         }),
       ),
       potRoi && (actionBarChanged || options.forceFullScan)
-        ? readPokerStarsActionBar(canvas, potRoi)
+        ? readPokerStarsActionBar(canvas, potRoi, options.tableBounds)
         : Promise.resolve({
             hasTurn: this.cachedActionBar.hasTurn,
             toCall: this.cachedActionBar.canCheck ? 0 : this.cachedActionBar.callAmount,

@@ -69,7 +69,7 @@ export const TimelineAndStats: React.FC<TimelineAndStatsProps> = ({
                     }`}
                   >
                     {ev.action}
-                    {ev.amountBB > 0 ? ` ${ev.amountBB} BB` : ''}
+                    {ev.amount > 0 ? ` €${ev.amount.toFixed(2)}` : ''}
                   </span>
                 </div>
               </div>

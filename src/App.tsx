@@ -33,7 +33,7 @@ export function App() {
   const [hasStream, setHasStream] = useState(false);
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(false);
   const [fourColorDeck, setFourColorDeck] = useState(false);
-  const [pollIntervalMs] = useState(120);
+  const [pollIntervalMs] = useState(80);
   const [smallBlind, setSmallBlind] = useState(0.01);
   const [bigBlind, setBigBlind] = useState(0.02);
   const [dealerSeat, setDealerSeat] = useState(0);
@@ -80,6 +80,12 @@ export function App() {
   roisRef.current = rois;
   const dealerSeatRef = useRef(dealerSeat);
   dealerSeatRef.current = dealerSeat;
+
+  // Pre-warm OCR workers silently on mount so Play starts with zero cold-start penalty
+  useEffect(() => {
+    const t = window.setTimeout(() => warmupOcrWorkers(), 400);
+    return () => window.clearTimeout(t);
+  }, []);
 
   const saveRois = useCallback((next: RoiBox[]) => {
     setRois(next);
@@ -204,7 +210,7 @@ export function App() {
         }
       }
 
-      if (forceFullScan || boundsShifted || now - lastAutoAdaptAtRef.current > 1200) {
+      if (forceFullScan || boundsShifted || now - lastAutoAdaptAtRef.current > 2500) {
         const adapted = autoAdaptRoisToFrame(canvas, activeRois);
         activeBounds = adapted.bounds;
         detectedHeroCards = adapted.detectedHeroCards;
@@ -218,7 +224,7 @@ export function App() {
           const movedSignificantly = adapted.rois.some((nr, idx) => {
             const prevR = activeRois[idx];
             if (!prevR) return true;
-            const threshold = nr.category === 'seat_stack' || nr.category === 'seat_bet' ? 0.030 : 0.004;
+            const threshold = nr.category === 'seat_stack' || nr.category === 'seat_bet' ? 0.030 : 0.008;
             return (
               Math.abs(nr.x - prevR.x) > threshold ||
               Math.abs(nr.y - prevR.y) > threshold ||
@@ -231,9 +237,9 @@ export function App() {
               const prevR = activeRois[idx];
               return (
                 !prevR ||
-                Math.abs(nr.x - prevR.x) > 0.004 ||
-                Math.abs(nr.y - prevR.y) > 0.004 ||
-                (nr.category === 'hero_card' && Math.abs(nr.w - prevR.w) > 0.004)
+                Math.abs(nr.x - prevR.x) > 0.008 ||
+                Math.abs(nr.y - prevR.y) > 0.008 ||
+                (nr.category === 'hero_card' && Math.abs(nr.w - prevR.w) > 0.008)
               );
             });
             activeRois = adapted.rois;
@@ -253,6 +259,7 @@ export function App() {
         fourColorDeck,
         activeSeats,
         forceFullScan: forceDueToAdapt,
+        tableBounds: activeBounds,
       });
       if (scanResult) {
         setLastScanLatencyMs(scanResult.latencyMs);
@@ -435,7 +442,7 @@ export function App() {
               <div className="flex items-center gap-2 text-[11px] text-slate-400">
                 <Radio className={`w-3 h-3 ${isRecording ? 'text-rose-400 animate-pulse' : 'text-slate-500'}`} />
                 <span className={isRecording ? 'text-emerald-300 font-medium' : 'text-slate-400'}>
-                  {isRecording ? 'LIVE TURBO 0.25s' : 'IN PAUSA'}
+                  {isRecording ? 'LIVE TURBO 80ms' : 'IN PAUSA'}
                 </span>
                 <span>•</span>
                 <span>{statusMessage}</span>
@@ -588,7 +595,7 @@ export function App() {
             {!hasStream && (
               <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-4 text-slate-400">
                 <p className="text-sm font-semibold text-slate-200">
-                  Riquadro Registrazione Tavolo (Turbo 0.25s • Auto-Adattamento Attivo)
+                  Riquadro Registrazione Tavolo (Turbo 80ms • Auto-Adattamento Attivo)
                 </p>
                 <p className="text-xs text-slate-500 mt-1">
                   Premi <span className="text-emerald-400 font-semibold">Play</span> e seleziona la finestra di PokerStars.
@@ -633,7 +640,12 @@ export function App() {
         {/* 2. Operational Advice + Live Table State DIRECTLY BELOW the capture box */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           <div className="lg:col-span-7">
-            <AdvicePanel advice={advice} street={street} handNumber={handNumber} />
+            <AdvicePanel
+              advice={advice}
+              street={street}
+              handNumber={handNumber}
+              heroHasTurn={snapshot?.source === 'screen' ? snapshot.actionBar?.hasTurn : undefined}
+            />
           </div>
           <div className="lg:col-span-5">
             <PokerTableView

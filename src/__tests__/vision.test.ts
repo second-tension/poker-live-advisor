@@ -187,6 +187,17 @@ describe('Local Vision Reader Helpers', () => {
     expect(zone.y + zone.h).toBeLessThanOrEqual(1.0);
     expect(zone.w).toBeGreaterThanOrEqual(0.5);
 
+    const boundedZone = getActionBarZone(potRoi, {
+      feltX: 0.08,
+      feltY: 0.10,
+      feltW: 0.84,
+      feltH: 0.78,
+      confidence: 0.9,
+    });
+    expect(boundedZone.y).toBeGreaterThanOrEqual(0.75);
+    expect(boundedZone.y + boundedZone.h).toBeLessThanOrEqual(1.0);
+    expect(boundedZone.w).toBeGreaterThanOrEqual(0.55);
+
     const snapshot: TableSnapshot = {
       timestamp: Date.now(),
       handNumber: 1,
@@ -223,5 +234,8 @@ describe('Local Vision Reader Helpers', () => {
       opponentStats: new Map(),
     });
     expect(advice.potOddsPct).toBeCloseTo((0.08 / (0.12 + 0.08)) * 100, 1);
+    expect(advice.sizingLabel).toContain('€');
+    expect(advice.sizingLabel).not.toContain('BB');
+    expect(advice.evEstimateEur).toBeDefined();
   });
 });

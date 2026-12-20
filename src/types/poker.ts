@@ -130,6 +130,7 @@ export interface OperationalAdvice {
   requiredEquityPct: number;
   spr: number;
   evEstimateBB: number;
+  evEstimateEur?: number;
   handStrength: string;
   boardTexture: BoardTexture | null;
   draws: DrawInfo | null;

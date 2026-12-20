@@ -24,7 +24,6 @@ export const PokerTableView: React.FC<PokerTableViewProps> = ({
   onEditHeroCard,
   onEditBoardCard,
 }) => {
-  const bb = snapshot?.bigBlind ?? 2;
   const heroCards: (Card | null)[] = [
     snapshot?.heroCards[0] ?? null,
     snapshot?.heroCards[1] ?? null,
@@ -41,8 +40,8 @@ export const PokerTableView: React.FC<PokerTableViewProps> = ({
 
       {/* Center Pot + Board */}
       <div className="relative z-10 h-full flex flex-col items-center justify-center">
-            <div className="mb-2 px-3.5 py-1 rounded-full bg-slate-950/85 border border-amber-500/40 text-amber-300 text-xs font-bold shadow">
-          POT: {snapshot ? `${snapshot.pot.toFixed(2)} (${(snapshot.pot / bb).toFixed(1)} BB)` : '0.0 BB'}
+        <div className="mb-2 px-3.5 py-1 rounded-full bg-slate-950/85 border border-amber-500/40 text-amber-300 text-xs font-bold shadow">
+          POT: {snapshot ? `€${snapshot.pot.toFixed(2)}` : '€0.00'}
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2">
@@ -141,7 +140,7 @@ export const PokerTableView: React.FC<PokerTableViewProps> = ({
             </div>
             <div className="flex items-center justify-between gap-2 mt-0.5 text-[11px]">
               <span className="text-slate-400">
-                {seat.lastAction === 'allin' ? 'ALL-IN' : `${(seat.stack / bb).toFixed(1)} BB`}
+                {seat.lastAction === 'allin' ? 'ALL-IN' : `€${seat.stack.toFixed(2)}`}
               </span>
               {seat.lastAction && seat.lastAction !== 'post' ? (
                 <span
@@ -154,12 +153,12 @@ export const PokerTableView: React.FC<PokerTableViewProps> = ({
                   }`}
                 >
                   {seat.lastAction}
-                  {seat.bet > 0 ? ` ${(seat.bet / bb).toFixed(1)}BB` : ''}
+                  {seat.bet > 0 ? ` €${seat.bet.toFixed(2)}` : ''}
                 </span>
               ) : (
                 seat.bet > 0 && (
                   <span className="text-amber-300 font-semibold">
-                    Bet {(seat.bet / bb).toFixed(1)} BB
+                    Bet €{seat.bet.toFixed(2)}
                   </span>
                 )
               )}

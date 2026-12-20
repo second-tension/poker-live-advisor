@@ -55,6 +55,9 @@ async function recognizeRankSafe(canvas: HTMLCanvasElement): Promise<{ text: str
   return task;
 }
 
+let numOcrQueue: Promise<unknown> = Promise.resolve();
+let actionOcrQueue: Promise<unknown> = Promise.resolve();
+
 async function getNumWorker(): Promise<Worker> {
   if (!numWorkerPromise) {
     numWorkerPromise = (async () => {
@@ -67,6 +70,32 @@ async function getNumWorker(): Promise<Worker> {
     })();
   }
   return numWorkerPromise;
+}
+
+async function recognizeNumSafe(canvas: HTMLCanvasElement): Promise<{ text: string; confidence: number }> {
+  const task = numOcrQueue.then(async () => {
+    const worker = await getNumWorker();
+    const { data } = await worker.recognize(canvas);
+    return {
+      text: data.text.trim(),
+      confidence: Math.round(data.confidence ?? 0),
+    };
+  });
+  numOcrQueue = task.catch(() => {});
+  return task;
+}
+
+async function recognizeActionSafe(canvas: HTMLCanvasElement): Promise<{ text: string; confidence: number }> {
+  const task = actionOcrQueue.then(async () => {
+    const worker = await getActionWorker();
+    const { data } = await worker.recognize(canvas);
+    return {
+      text: data.text.trim(),
+      confidence: Math.round(data.confidence ?? 0),
+    };
+  });
+  actionOcrQueue = task.catch(() => {});
+  return task;
 }
 
 export async function terminateOcrWorker(): Promise<void> {
@@ -806,9 +835,8 @@ export async function readSeatActionBadge(
   }
   octx.putImageData(outImg, pad, pad);
 
-  const worker = await getActionWorker();
-  const { data } = await worker.recognize(out);
-  if ((data.confidence ?? 0) < 35) return null;
+  const data = await recognizeActionSafe(out);
+  if (data.confidence < 35) return null;
   const txt = data.text.toLowerCase().replace(/[^a-z]/g, '');
   if (!txt) return null;
   if (txt.includes('allin') || txt.includes('all1n') || txt.includes('allm')) return 'allin';
@@ -826,9 +854,24 @@ export interface ActionBarReadResult {
   actionBar: HeroActionBarState;
 }
 
-export function getActionBarZone(potRoi: RoiBox): RoiBox {
+export function getActionBarZone(potRoi: RoiBox, tableBounds?: { feltX: number; feltY: number; feltW: number; feltH: number; confidence: number }): RoiBox {
+  if (tableBounds && tableBounds.confidence >= 0.7) {
+    const x = Math.max(0, tableBounds.feltX + tableBounds.feltW * 0.28);
+    const y = Math.min(0.84, Math.max(0.70, tableBounds.feltY + tableBounds.feltH * 0.88));
+    const w = Math.min(1 - x, Math.max(0.55, tableBounds.feltW * 0.80));
+    const h = Math.min(1 - y, Math.max(0.14, tableBounds.feltH * 0.34));
+    return {
+      id: 'ps_action_bar',
+      label: 'PS Action Bar',
+      category: 'pot',
+      x,
+      y,
+      w,
+      h,
+    };
+  }
   const x = Math.max(0, potRoi.x - 0.30);
-  const w = Math.min(0.88, 1 - x);
+  const w = Math.min(0.92, 1 - x);
   return {
     id: 'ps_action_bar',
     label: 'PS Action Bar',
@@ -861,11 +904,12 @@ function emptyActionBar(isBlack: boolean): HeroActionBarState {
 export async function readPokerStarsActionBar(
   sourceCanvas: HTMLCanvasElement,
   potRoi: RoiBox | undefined,
+  tableBounds?: { feltX: number; feltY: number; feltW: number; feltH: number; confidence: number },
 ): Promise<ActionBarReadResult> {
   if (typeof document === 'undefined' || !potRoi || sourceCanvas.width === 0 || sourceCanvas.height === 0) {
     return { hasTurn: false, toCall: null, actionBar: emptyActionBar(true) };
   }
-  const zone = getActionBarZone(potRoi);
+  const zone = getActionBarZone(potRoi, tableBounds);
   const cropped = cropRoiToCanvas(sourceCanvas, zone, 3);
   const ctx = cropped.getContext('2d', { willReadFrequently: true });
   if (!ctx) return { hasTurn: false, toCall: null, actionBar: emptyActionBar(true) };
@@ -1150,10 +1194,8 @@ export async function readPokerStarsActionBar(
 
   // Fallback to Tesseract ONLY on unresolved lines inside unresolved buttons
   if (unresolvedButtons.length > 0) {
-    const worker = await getActionWorker();
-    const numWorker = await getNumWorker();
     const recognizeMaskBox = async (
-      wkr: Worker,
+      kind: 'action' | 'num',
       box: { x0: number; y0: number; x1: number; y1: number },
     ): Promise<string> => {
       const ow = Math.max(1, box.x1 - box.x0 + 1);
@@ -1178,8 +1220,8 @@ export async function readPokerStarsActionBar(
         }
       }
       octx.putImageData(outImg, pad, pad);
-      const { data } = await wkr.recognize(out);
-      return data.text.trim();
+      const data = kind === 'action' ? await recognizeActionSafe(out) : await recognizeNumSafe(out);
+      return data.text;
     };
 
     for (const bb of unresolvedButtons) {
@@ -1187,14 +1229,14 @@ export async function readPokerStarsActionBar(
       if (bb.lineBands.length >= 2) {
         // Read top line (action word) and bottom line (amount) separately so stacked lines don't scramble LSTM!
         const topFast = matchActionBadgeFast(mask, w, bb.lineBands[0]);
-        const topTxt = topFast ?? (await recognizeMaskBox(worker, bb.lineBands[0]));
+        const topTxt = topFast ?? (await recognizeMaskBox('action', bb.lineBands[0]));
         const botFast = matchNumericBandFast(mask, w, bb.lineBands[1]);
-        const botTxt = botFast ? String(botFast.value) : await recognizeMaskBox(numWorker, bb.lineBands[1]);
+        const botTxt = botFast ? String(botFast.value) : await recognizeMaskBox('num', bb.lineBands[1]);
         raw = `${topTxt} ${botTxt}`.trim();
       } else {
         const tight = findTightForegroundBox(mask, w, h, bb);
         if (!tight) continue;
-        raw = await recognizeMaskBox(worker, tight);
+        raw = await recognizeMaskBox('action', tight);
       }
       const lower = raw.toLowerCase();
       if (!raw) continue;
@@ -1329,7 +1371,7 @@ export async function readNumericRoi(
   }
   const fastNum = matchNumericBandFast(cleanMask, nw, { x0: 0, y0: 0, x1: nw - 1, y1: nh - 1 });
   const isCleanCurrencyFormat = fastNum ? /^\d+\.\d{2}$/.test(fastNum.raw) : false;
-  if (fastNum && (fastNum.confidence >= 72 || (isCleanCurrencyFormat && fastNum.confidence >= 66))) {
+  if (fastNum && (fastNum.confidence >= 68 || (isCleanCurrencyFormat && fastNum.confidence >= 60))) {
     const maxReasonable =
       roi.category === 'seat_bet'
         ? Math.max(50, bigBlind * 250)
@@ -1368,8 +1410,8 @@ export async function readNumericRoi(
   // Wait: why did `€0.02` (s5Bet) SUCCEED (`0.02`) and `Pot: €0.54` SUCCEED (`0.54`), while `€0.20` (s3Bet) returned `null`?!
   // Look at `€0.20`: `pad = 16` on `36px` height -> `out` is `~160x68`! What did `numWorker.recognize(out)` return for `€0.20`?
   // Let's check by adding a retry with `PSM.SINGLE_WORD` OR `tessedit_char_whitelist` without `€`? No, check `data.text` and `data.confidence` first!
-  const worker = await getNumWorker();
-  let { data } = await worker.recognize(out);
+  const res = await recognizeNumSafe(out);
+  let data = { text: res.text, confidence: res.confidence };
   // Also fallback when Tesseract `SINGLE_LINE` on a tight white-on-green `€0.20` crop returns `0` or low-confidence or misses `.`!
   // On `seat_bet` and `pot`, if `€` got glued or confused (`data.text` missing `.` or `0.xx`), retry with `PSM.SINGLE_WORD` OR check if `stripSaturatedChip` wasn't needed
   if (((data.confidence ?? 0) < 35 || !/\d/.test(data.text)) && numericBand !== targetBand) {
@@ -1394,14 +1436,14 @@ export async function readNumericRoi(
         }
       }
       fctx.putImageData(fullImg, pad, pad);
-      const retryRes = await worker.recognize(outFull);
-      if (/\d/.test(retryRes.data.text) && (retryRes.data.confidence ?? 0) >= (data.confidence ?? 0)) {
-        data = retryRes.data;
+      const retryRes = await recognizeNumSafe(outFull);
+      if (/\d/.test(retryRes.text) && retryRes.confidence >= data.confidence) {
+        data = retryRes;
       }
     }
   }
   // If `pot` STILL had no digits or low confidence, try `validBands[1]` or full cropped mask!
-  if (roi.category === 'pot' && (!/\d/.test(data.text) || (data.confidence ?? 0) < 25) && validBands.length >= 2) {
+  if (roi.category === 'pot' && (!/\d/.test(data.text) || data.confidence < 25) && validBands.length >= 2) {
     const b1 = validBands[1];
     const nb1 = isolateRightmostNumericWord(mask, width, b1);
     const bw1 = Math.max(1, nb1.x1 - nb1.x0 + 1);
@@ -1425,15 +1467,15 @@ export async function readNumericRoi(
         }
       }
       ctx1.putImageData(img1, pad, pad);
-      const r1 = await worker.recognize(out1);
-      if (/\d/.test(r1.data.text) && (r1.data.confidence ?? 0) > (data.confidence ?? 0)) {
-        data = r1.data;
+      const r1 = await recognizeNumSafe(out1);
+      if (/\d/.test(r1.text) && r1.confidence > data.confidence) {
+        data = r1;
       }
     }
   }
   // Fallback 3: if primary pass still has low confidence or missed digits (e.g. `€0.20` where `€` pulls LSTM confidence to 0!),
   // skip the leftmost isolated glyph (`€`/`$`) and re-recognize the pure digits `0.20`!
-  if ((data.confidence ?? 0) < 25 || !/\d/.test(data.text) || parseNumericText(data.text) === null) {
+  if (data.confidence < 25 || !/\d/.test(data.text) || parseNumericText(data.text) === null) {
     const nbW = numericBand.x1 - numericBand.x0 + 1;
     const nbH = numericBand.y1 - numericBand.y0 + 1;
     let firstGapX = -1;
@@ -1499,9 +1541,9 @@ export async function readNumericRoi(
             }
           }
           sctx.putImageData(sImg, pad, pad);
-          const rStrip = await worker.recognize(outStrip);
-          if (/\d/.test(rStrip.data.text) && parseNumericText(rStrip.data.text) !== null && (rStrip.data.confidence ?? 0) >= (data.confidence ?? 0)) {
-            data = rStrip.data;
+          const rStrip = await recognizeNumSafe(outStrip);
+          if (/\d/.test(rStrip.text) && parseNumericText(rStrip.text) !== null && rStrip.confidence >= data.confidence) {
+            data = rStrip;
           }
         }
       }

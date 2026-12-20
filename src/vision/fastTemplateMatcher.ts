@@ -279,6 +279,12 @@ function getDigitTemplates(): CharTemplate[] {
       const resBold = renderGlyphTemplate(ch, font, 'bold', 0);
       if (resBold) templates.push({ char: ch, ...resBold });
     }
+    for (const scaleX of [0.74, 0.85]) {
+      const resCondBold = renderGlyphTemplate(ch, 'Arial, sans-serif', 'bold', 0, scaleX);
+      if (resCondBold) templates.push({ char: ch, ...resCondBold });
+      const resCondNorm = renderGlyphTemplate(ch, 'Arial, sans-serif', 'normal', 0, scaleX);
+      if (resCondNorm) templates.push({ char: ch, ...resCondNorm });
+    }
     const resNorm = renderGlyphTemplate(ch, 'Arial, sans-serif', 'normal', 0);
     if (resNorm) templates.push({ char: ch, ...resNorm });
   }
@@ -332,6 +338,10 @@ function getActionWordTemplates(): ActionWordTemplate[] {
       const tplNorm = renderGlyphTemplate(w.text, font, 'normal', 0);
       if (tplNorm) res.push({ key: w.key, bitmap: tplNorm.bitmap, aspectRatio: tplNorm.aspectRatio });
     }
+    const tplCond = renderGlyphTemplate(w.text, 'Arial, sans-serif', 'bold', 0, 0.80);
+    if (tplCond) res.push({ key: w.key, bitmap: tplCond.bitmap, aspectRatio: tplCond.aspectRatio });
+    const tplCondNorm = renderGlyphTemplate(w.text, 'Arial, sans-serif', 'normal', 0, 0.80);
+    if (tplCondNorm) res.push({ key: w.key, bitmap: tplCondNorm.bitmap, aspectRatio: tplCondNorm.aspectRatio });
   }
   cachedActionWordTemplates = res;
   return res;
