@@ -359,13 +359,18 @@ export class ScreenTableReader {
     }
 
     // In Texas Hold'em Hero ALWAYS has either 2 hole cards or 0 hole cards (folded/mucking).
-    // If only 1 Hero slot returned a weak card while the other slot is empty (`null`), treat Hero as folded/no-hand (0 cards)
-    // unless `hero_1` or `hero_2` merely awaits OCR on a real 2-card cluster!
+    // Clear both Hero slots ONLY when the empty slot genuinely has NO visible card (`!hasCard`).
+    // If `hasCard` IS true (e.g. Ace behind + 9 in front, and 9 failed 1 frame of rank OCR), keep the already-read Ace visible
+    // and let the next frame finish reading the 9 rather than throwing away the Ace!
     const h0Dbg = this.cachedCardDebugs.get('hero_1');
     const h1Dbg = this.cachedCardDebugs.get('hero_2');
+    const h0Roi = rois.find((r) => r.id === 'hero_1');
+    const h1Roi = rois.find((r) => r.id === 'hero_2');
+    const h0Visible = h0Dbg ? h0Dbg.hasCard : h0Roi ? hasCardFace(canvas, h0Roi) : false;
+    const h1Visible = h1Dbg ? h1Dbg.hasCard : h1Roi ? hasCardFace(canvas, h1Roi) : false;
     if (
-      (this.cachedHeroCards[0] === null && this.cachedHeroCards[1] !== null && (!h0Dbg || !h0Dbg.hasCard)) ||
-      (this.cachedHeroCards[1] === null && this.cachedHeroCards[0] !== null && (!h1Dbg || !h1Dbg.hasCard))
+      (this.cachedHeroCards[0] === null && this.cachedHeroCards[1] !== null && !h0Visible) ||
+      (this.cachedHeroCards[1] === null && this.cachedHeroCards[0] !== null && !h1Visible)
     ) {
       this.cachedHeroCards[0] = null;
       this.cachedHeroCards[1] = null;

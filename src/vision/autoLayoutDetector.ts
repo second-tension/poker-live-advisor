@@ -804,10 +804,10 @@ export function autoAdaptRoisToFrame(
     const largest = [...rawHeroRects].sort((a, b) => b.area - a.area)[0];
     const cluster = rawHeroRects.filter(
       (rc) =>
-        rc.y1 >= largest.y0 - largest.h * 0.25 &&
-        rc.y0 <= largest.y1 + largest.h * 0.25 &&
-        rc.x0 >= largest.x0 - (largest.h * 1.2) / pxAspect &&
-        rc.x1 <= largest.x1 + (largest.h * 1.2) / pxAspect,
+        rc.y1 >= largest.y0 - largest.h * 0.35 &&
+        rc.y0 <= largest.y1 + largest.h * 0.35 &&
+        rc.x0 >= largest.x0 - (largest.h * 1.4) / pxAspect &&
+        rc.x1 <= largest.x1 + (largest.h * 1.4) / pxAspect,
     );
     const ux0 = Math.min(...cluster.map((c) => c.x0));
     const uy0 = Math.min(...cluster.map((c) => c.y0));
@@ -817,45 +817,43 @@ export function autoAdaptRoisToFrame(
     const uh = uy1 - uy0;
     const uwPx = uw * pxAspect;
 
-    if (uwPx >= uh * 0.88) {
+    if (uwPx >= uh * 0.78) {
       detectedHeroCards = 2;
       const mergedBox: PixelRect = { x0: ux0, y0: uy0, x1: ux1, y1: uy1, w: uw, h: uh, area: largest.area };
-      // Card 2 (`hero_2`) is ALWAYS unclipped in front; `rightCard.x0` is Card 2's actual left edge!
-      // IMPORTANT: NEVER shift `c2Start` left by `0.008 * uw` when `rightCard` was found — on `hero_2`,
-      // starting `0.008 * uw` left puts Card 2's dark left border + Card 1's right white edge inside `hero_2`'s crop!
-      // Instead, shift `c2Start` by `+0.002 * uw` INSIDE `rightCard.x0` (`rightCard.x0` already starts at Card 2's white interior edge!),
-      // so `hero_2` ALWAYS starts cleanly on Card 2's white paper (`0` border noise!)!
-      const card2MinW = (uh * 0.62) / pxAspect;
-      const rightCard = cluster.find((c) => c.x0 >= ux0 + uw * 0.14 && c.area >= largest.area * 0.35);
-      const geomFrac = Math.max(0.18, Math.min(0.50, (uwPx - uh * 0.70) / Math.max(0.001, uwPx)));
+      const card2MinW = (uh * 0.56) / pxAspect;
+      const rightCard = cluster.find(
+        (c) => c.x0 >= ux0 + uw * 0.14 && c.h >= uh * 0.65 && c.area >= largest.area * 0.35,
+      );
+      const geomFrac = Math.max(0.18, Math.min(0.50, (uwPx - uh * 0.72) / Math.max(0.001, uwPx)));
       const seamFrac = findHeroCardSeam(canvas, mergedBox);
       const rightCardFrac = rightCard ? (rightCard.x0 - ux0) / Math.max(0.001, uw) : null;
       const rawSplitFrac =
-        rightCardFrac !== null && rightCardFrac >= 0.14 && rightCardFrac <= 0.56
+        rightCardFrac !== null && rightCardFrac >= 0.14 && rightCardFrac <= 0.58
           ? rightCardFrac
-          : seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.12
+          : seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.14
             ? seamFrac
             : geomFrac;
-      const rawC2Start = ux0 + uw * Math.max(0.14, Math.min(0.56, rawSplitFrac + (rightCardFrac !== null ? -0.002 : 0.004)));
+      const rawC2Start = ux0 + uw * Math.max(0.14, Math.min(0.58, rawSplitFrac + (rightCardFrac !== null ? 0.002 : 0.004)));
       const c2Start = Math.max(ux0 + uw * 0.12, Math.min(ux1 - card2MinW, rawC2Start));
-      const c2Y0 = rightCard ? Math.min(uy0 + uh * 0.14, Math.max(uy0, rightCard.y0)) : uy0;
-      const c2H = rightCard ? Math.max(uh * 0.85, rightCard.h) : uh;
+      const c2Y0 = rightCard ? rightCard.y0 : uy0;
+      const c2H = rightCard ? rightCard.h : uh;
 
+      // Keep `hero_1` anchored at `ux0 - 0.004` and `uy0 - 0.008` so 'A' / '10' in wide overlaps never touch x=0 or y=0!
       setRoi('hero_1', {
         x: Math.max(0, ux0 - 0.004),
-        y: Math.max(0, uy0 - 0.006),
-        w: Math.max(0.018, c2Start - ux0 + 0.002),
-        h: uh + 0.008,
+        y: Math.max(0, uy0 - 0.008),
+        w: Math.max(0.018, c2Start - ux0 + 0.003),
+        h: uh + 0.012,
       });
       setRoi('hero_2', {
         x: c2Start,
-        y: Math.max(0, c2Y0 - 0.006),
+        y: Math.max(0, c2Y0 - 0.004),
         w: Math.max(0.036, ux1 - c2Start + 0.004),
         h: c2H + 0.008,
       });
-    } else if (uwPx >= uh * 0.50 && uh >= feltH * 0.14) {
+    } else if (uwPx >= uh * 0.45 && uh >= feltH * 0.12) {
       // Only Card 2 (front/right card) was a contiguous white rectangle (Card 1's narrow exposed strip was fragmented by its rank/pip ink!).
-      // Place hero_2 directly on the detected front card, and place hero_1 directly to its left (`~0.32 * uh` wide)!
+      // Place hero_2 directly on the detected front card, and place hero_1 directly to its left (`~0.34 * uh` wide)!
       detectedHeroCards = 2;
       const leftStripW = (uh * 0.34) / pxAspect;
       const c1X = Math.max(0, ux0 - leftStripW);
