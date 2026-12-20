@@ -218,14 +218,23 @@ export function App() {
           const movedSignificantly = adapted.rois.some((nr, idx) => {
             const prevR = activeRois[idx];
             if (!prevR) return true;
-            const threshold = nr.category === 'seat_stack' || nr.category === 'seat_bet' ? 0.030 : 0.008;
-            return Math.abs(nr.x - prevR.x) > threshold || Math.abs(nr.y - prevR.y) > threshold;
+            const threshold = nr.category === 'seat_stack' || nr.category === 'seat_bet' ? 0.030 : 0.004;
+            return (
+              Math.abs(nr.x - prevR.x) > threshold ||
+              Math.abs(nr.y - prevR.y) > threshold ||
+              (nr.category === 'hero_card' && Math.abs(nr.w - prevR.w) > threshold)
+            );
           });
           if (movedSignificantly) {
             const heroOrBoardMoved = adapted.rois.some((nr, idx) => {
               if (nr.category !== 'hero_card' && nr.category !== 'board_card') return false;
               const prevR = activeRois[idx];
-              return !prevR || Math.abs(nr.x - prevR.x) > 0.008 || Math.abs(nr.y - prevR.y) > 0.008;
+              return (
+                !prevR ||
+                Math.abs(nr.x - prevR.x) > 0.004 ||
+                Math.abs(nr.y - prevR.y) > 0.004 ||
+                (nr.category === 'hero_card' && Math.abs(nr.w - prevR.w) > 0.004)
+              );
             });
             activeRois = adapted.rois;
             saveRois(adapted.rois);

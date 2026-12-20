@@ -176,13 +176,14 @@ export function detectTableBounds(canvas: HTMLCanvasElement): TableBounds {
 }
 
 /**
- * Finds the exact normalized X fraction (0.20..0.60) of the dark dividing border line between
- * two overlapping Hero hole cards (e.g. 6♠ and 10♣ on PokerStars).
+ * Finds the exact normalized X fraction (0.14..0.52) of the dividing border/shadow seam between
+ * two overlapping Hero hole cards (e.g. 7♦ and 4♦ or A♠ and 9♥ on PokerStars),
+ * immune to bright soft grey shadows AND immune to colored rank/suit pips.
  */
 function findHeroCardSeam(canvas: HTMLCanvasElement, merged: PixelRect): number | null {
   if (typeof document === 'undefined') return null;
-  const dw = 100;
-  const dh = 80;
+  const dw = 120;
+  const dh = 90;
   const tmp = document.createElement('canvas');
   tmp.width = dw;
   tmp.height = dh;
@@ -196,37 +197,105 @@ function findHeroCardSeam(canvas: HTMLCanvasElement, merged: PixelRect): number 
   ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, dw, dh);
   const data = ctx.getImageData(0, 0, dw, dh).data;
 
-  // Card 2's left border is a vertical dark line running through BOTH the upper half AND the lower half (y = 0.50..0.90),
-  // whereas Card 1's rank/suit ('10', '4', '♠') only exist in y = 0.05..0.50!
-  // Requiring lower-half continuity lets us scan safely all the way down to x = 0.20 for tight 70%-overlapped hands like 4♦ 5♣!
+  // Card 2's left border/drop-shadow sits between x = 0.14..0.50 of the merged Hero cluster and runs
+  // continuously down the LOWER half (y = 0.54..0.92), where Card 1 has NO corner rank/suit ink!
+  // On PokerStars, Card 2's left edge can be a soft neutral grey shadow (lum ~ 160..228, sat < 28)
+  // immediately followed on the right (x+2..x+5) by bright white Card 2 paper (lum >= 235, sat < 24).
+  // Meanwhile, Card 2's large center suit pip (e.g. big ♦/♥/♠/♣ at x ~ 0.42..0.75) is either HIGH-SATURATION
+  // (red/blue/green) or NOT preceded by white paper at x-2..x-4 and NOT a thin vertical 1-5px neutral seam!
+  const pxAspect = canvas.width > 0 && canvas.height > 0 ? canvas.width / canvas.height : 16 / 9;
+  const uwPx = merged.w * pxAspect;
+  // Estimate expected Card 1 exposed fraction from full card height (`cardW ~ 0.68..0.72 * uh`):
+  // Note: when FeedBett's nameplate overlaps the right side of Card 2, `uwPx` can be narrower than 2 full cards,
+  // so allow `x` up to `0.50`, but strongly prefer `x` near `(uwPx - uh * 0.70) / uwPx` when unclipped,
+  // or `~ 0.25..0.44 * (uh / uwPx)` (exposed Card 1 strip is consistently ~22..38% of card height!).
+  const expectedExposedW = (merged.h * 0.30) / Math.max(0.001, uwPx);
+  const minSeamFrac = Math.max(0.14, Math.min(0.28, expectedExposedW * 0.48));
+  const maxSeamFrac = Math.min(0.52, Math.max(0.36, (merged.h * 0.56) / Math.max(0.001, uwPx)));
+
   let bestCol = -1;
-  let bestScore = -1;
-  const xStart = Math.floor(dw * 0.20);
-  const xEnd = Math.floor(dw * 0.52);
+  let bestScore = -Infinity;
+  const xStart = Math.floor(dw * minSeamFrac);
+  const xEnd = Math.floor(dw * maxSeamFrac);
+
+  // Measure per-column neutral shadow & brightness step in lower half (y = 0.52..0.92) + upper half (y = 0.08..0.48)
   for (let x = xStart; x <= xEnd; x++) {
-    let upperDark = 0;
-    let lowerDark = 0;
-    let rightWhiteHits = 0;
-    for (let y = Math.floor(dh * 0.14); y < Math.floor(dh * 0.90); y++) {
+    let lowerShadowHits = 0;
+    let upperShadowHits = 0;
+    let lowerStepSum = 0;
+    let upperStepSum = 0;
+    let lowerWhiteRight = 0;
+    let lowerColoredPenalty = 0;
+
+    for (let y = Math.floor(dh * 0.08); y < Math.floor(dh * 0.92); y++) {
       const idx = (y * dw + x) * 4;
-      const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-      if (lum < 172) {
-        if (y < dh * 0.50) upperDark++;
-        else lowerDark++;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+
+      // Look 3px to the right for bright white Card 2 paper
+      const rx = Math.min(dw - 1, x + 3);
+      const rIdx = (y * dw + rx) * 4;
+      const rr = data[rIdx];
+      const rg = data[rIdx + 1];
+      const rb = data[rIdx + 2];
+      const rLum = 0.299 * rr + 0.587 * rg + 0.114 * rb;
+      const rSat = Math.max(rr, rg, rb) - Math.min(rr, rg, rb);
+
+      // Look 3px to the left for Card 1 paper (not dark felt)
+      const lx = Math.max(0, x - 3);
+      const lIdx = (y * dw + lx) * 4;
+      const lr = data[lIdx];
+      const lg = data[lIdx + 1];
+      const lb = data[lIdx + 2];
+      const lLum = 0.299 * lr + 0.587 * lg + 0.114 * lb;
+
+      const isLower = y >= dh * 0.52;
+      if (sat > 35 && lum < 200) {
+        if (isLower) lowerColoredPenalty += 3;
+        continue;
       }
-      if (x + 2 < dw) {
-        const rIdx = (y * dw + x + 2) * 4;
-        const rLum = 0.299 * data[rIdx] + 0.587 * data[rIdx + 1] + 0.114 * data[rIdx + 2];
-        if (rLum >= 190) rightWhiteHits++;
+
+      // Neutral border/shadow pixel: darker than right paper by >= 14 lum (catches BOTH dark 2px lines AND soft #cccccc/#dcdcdc PokerStars drop shadows!)
+      const stepRight = rLum - lum;
+      const isNeutralBorderOrShadow = sat < 30 && lum < 236 && (lum < 185 || (stepRight >= 12 && rLum >= 225 && rSat < 25));
+      if (isNeutralBorderOrShadow) {
+        if (isLower) {
+          lowerShadowHits++;
+          if (stepRight > 0) lowerStepSum += Math.min(80, stepRight);
+        } else {
+          upperShadowHits++;
+          if (stepRight > 0) upperStepSum += Math.min(80, stepRight);
+        }
+      }
+      if (isLower && rLum >= 225 && rSat < 25 && lLum >= 165) {
+        lowerWhiteRight++;
       }
     }
-    const darkHits = upperDark + lowerDark;
-    const score = darkHits * 2 + rightWhiteHits;
-    if (lowerDark >= dh * 0.16 && darkHits >= dh * 0.34 && score > bestScore) {
+
+    // Must have genuine continuity in the lower half (where Card 1's corner glyphs NEVER exist!)
+    // AND must NOT be a wide center black pip (e.g. giant ♠/♣ in the middle of Card 2, which also has dark pixels at x+3, not white right!)
+    if (lowerShadowHits < dh * 0.14 || lowerWhiteRight < dh * 0.14) continue;
+
+    // Bonus if the seam has a top-edge step (Card 2's top corner shifted relative to Card 1)
+    let topEdgeBonus = 0;
+    for (let y = 0; y < Math.floor(dh * 0.14); y++) {
+      const idx = (y * dw + x) * 4;
+      const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+      const sat = Math.max(data[idx], data[idx + 1], data[idx + 2]) - Math.min(data[idx], data[idx + 1], data[idx + 2]);
+      if (sat < 30 && lum < 225) topEdgeBonus += 1.5;
+    }
+
+    const totalHits = lowerShadowHits * 1.6 + upperShadowHits;
+    const score = totalHits * 3 + (lowerStepSum + upperStepSum) * 0.12 + lowerWhiteRight * 1.2 + topEdgeBonus - lowerColoredPenalty * 4;
+    if (score > bestScore) {
       bestScore = score;
       bestCol = x;
     }
   }
+
   if (bestCol < 0) return null;
   return bestCol / dw;
 }
@@ -820,35 +889,43 @@ export function autoAdaptRoisToFrame(
     if (uwPx >= uh * 0.78) {
       detectedHeroCards = 2;
       const mergedBox: PixelRect = { x0: ux0, y0: uy0, x1: ux1, y1: uy1, w: uw, h: uh, area: largest.area };
-      const card2MinW = (uh * 0.56) / pxAspect;
+      const card2MinW = (uh * 0.44) / pxAspect;
       const rightCard = cluster.find(
         (c) => c.x0 >= ux0 + uw * 0.14 && c.h >= uh * 0.65 && c.area >= largest.area * 0.35,
       );
-      const geomFrac = Math.max(0.18, Math.min(0.50, (uwPx - uh * 0.72) / Math.max(0.001, uwPx)));
+      // Estimate exposed Card 1 width from `uh` (~28% of card height on PokerStars) as well as unclipped `uwPx - 0.70*uh`.
+      // When FeedBett's nameplate clips Card 2's right edge, `uwPx - 0.70*uh` underestimates Card 1 (`geomFrac` ~0.18),
+      // while `(uh * 0.28) / uwPx` stays accurate (~0.27..0.34).
+      const unclippedFrac = (uwPx - uh * 0.70) / Math.max(0.001, uwPx);
+      const heightBasedFrac = (uh * 0.28) / Math.max(0.001, uwPx);
+      const geomFrac = Math.max(0.18, Math.min(0.46, Math.max(unclippedFrac, heightBasedFrac * 0.85)));
       const seamFrac = findHeroCardSeam(canvas, mergedBox);
       const rightCardFrac = rightCard ? (rightCard.x0 - ux0) / Math.max(0.001, uw) : null;
       const rawSplitFrac =
-        rightCardFrac !== null && rightCardFrac >= 0.14 && rightCardFrac <= 0.58
+        rightCardFrac !== null && rightCardFrac >= 0.14 && rightCardFrac <= 0.54
           ? rightCardFrac
-          : seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.14
+          : seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.18
             ? seamFrac
             : geomFrac;
-      const rawC2Start = ux0 + uw * Math.max(0.14, Math.min(0.58, rawSplitFrac + (rightCardFrac !== null ? 0.002 : 0.004)));
-      const c2Start = Math.max(ux0 + uw * 0.12, Math.min(ux1 - card2MinW, rawC2Start));
+      const rawC2Start = ux0 + uw * Math.max(0.14, Math.min(0.54, rawSplitFrac + (rightCardFrac !== null ? 0.002 : 0.003)));
+      const c2Start = Math.max(ux0 + uw * 0.14, Math.min(ux1 - card2MinW, rawC2Start));
       const c2Y0 = rightCard ? rightCard.y0 : uy0;
       const c2H = rightCard ? rightCard.h : uh;
 
       // Keep `hero_1` anchored at `ux0 - 0.004` and `uy0 - 0.008` so 'A' / '10' in wide overlaps never touch x=0 or y=0!
+      // Clamp `hero_1` width so it ends cleanly AT `c2Start` (never spilling past the seam into Card 2's rank!).
       setRoi('hero_1', {
         x: Math.max(0, ux0 - 0.004),
         y: Math.max(0, uy0 - 0.008),
-        w: Math.max(0.018, c2Start - ux0 + 0.003),
+        w: Math.max(0.016, c2Start - Math.max(0, ux0 - 0.004)),
         h: uh + 0.012,
       });
+      // When FeedBett's nameplate clips Card 2's right edge (`ux1 - c2Start < 0.65 * uh / pxAspect`),
+      // `hero_2` width still only needs Card 2's top-left corner (`~0.68 * uh / pxAspect`) to read rank + pip cleanly!
       setRoi('hero_2', {
         x: c2Start,
         y: Math.max(0, c2Y0 - 0.004),
-        w: Math.max(0.036, ux1 - c2Start + 0.004),
+        w: Math.max(0.036, Math.min(0.10, Math.max(ux1 - c2Start + 0.004, (uh * 0.66) / pxAspect))),
         h: c2H + 0.008,
       });
     } else if (uwPx >= uh * 0.45 && uh >= feltH * 0.12) {

@@ -26,6 +26,8 @@ async function getActionWorker(): Promise<Worker> {
   return actionWorkerPromise;
 }
 
+let rankOcrQueue: Promise<unknown> = Promise.resolve();
+
 async function getRankWorker(): Promise<Worker> {
   if (!rankWorkerPromise) {
     rankWorkerPromise = (async () => {
@@ -38,6 +40,19 @@ async function getRankWorker(): Promise<Worker> {
     })();
   }
   return rankWorkerPromise;
+}
+
+async function recognizeRankSafe(canvas: HTMLCanvasElement): Promise<{ text: string; confidence: number }> {
+  const task = rankOcrQueue.then(async () => {
+    const worker = await getRankWorker();
+    const { data } = await worker.recognize(canvas);
+    return {
+      text: data.text.trim(),
+      confidence: Math.round(data.confidence ?? 0),
+    };
+  });
+  rankOcrQueue = task.catch(() => {});
+  return task;
 }
 
 async function getNumWorker(): Promise<Worker> {
@@ -270,7 +285,15 @@ export function extractForegroundMask(img: ImageData): {
   })();
   const mask = new Uint8Array(total);
   for (let i = 0; i < total; i++) {
-    mask[i] = isInverted ? (lums[i] > thresh ? 1 : 0) : lums[i] < thresh ? 1 : 0;
+    if (isInverted) {
+      mask[i] = lums[i] > thresh ? 1 : 0;
+    } else {
+      const p = i * 4;
+      const sat = Math.max(data[p], data[p + 1], data[p + 2]) - Math.min(data[p], data[p + 1], data[p + 2]);
+      // On a light/white card, colored red/blue/green rank & suit ink can have luminance ~ 95..175
+      // (higher than black borders/shadows if Otsu lands around ~120); include saturated non-white pixels directly!
+      mask[i] = lums[i] < thresh || (sat >= 40 && lums[i] < 210) ? 1 : 0;
+    }
   }
 
   return { mask, width, height, isInverted };
@@ -463,18 +486,18 @@ export function classifyPipShape(
     const isDiamondShape =
       topTipWidth < 0.45 &&
       lowWidth < 0.52 &&
-      midWidth >= topWidth * 1.08 &&
-      maxRowY >= 0.30 &&
-      maxRowY <= 0.70;
+      midWidth >= topWidth * 1.05 &&
+      maxRowY >= 0.28 &&
+      maxRowY <= 0.72;
     const heartScore =
       (hasTopCleft && !isDiamondShape ? 2.8 : 0) +
       (topWidth > lowWidth * 1.35 ? 1.8 : 0) +
       (maxRowY < 0.36 && topWidth >= 0.52 ? 1.6 : 0);
     const diamondScore =
       (isDiamondShape ? 3.6 : 0) +
-      (Math.abs(topWidth - lowWidth) < 0.28 ? 1.6 : 0) +
-      (midWidth > topWidth * 1.15 && midWidth > lowWidth * 1.15 ? 2.0 : 0) +
-      (maxRowY >= 0.34 && maxRowY <= 0.66 ? 1.5 : 0);
+      (Math.abs(topWidth - lowWidth) < 0.30 ? 1.6 : 0) +
+      (midWidth > topWidth * 1.12 && midWidth > lowWidth * 1.12 ? 2.0 : 0) +
+      (maxRowY >= 0.32 && maxRowY <= 0.68 ? 1.5 : 0);
 
     return heartScore > diamondScore ? 'h' : 'd';
   }
@@ -1602,10 +1625,17 @@ export async function readCardRoiWithDebug(
   // On `hero_1`, if the exposed card slice is wide (`cropped.width >= cropped.height * 0.54`),
   // keep `0.98 * cropped.width`? Remember: BEFORE our edit in `verify_a9_5`, `hero_1` ALWAYS used `0.98` and `T7_34px` returned `Tc 7s` cleanly!
   // Let's restore `0.98` on `hero_1` so `T7_34px` never breaks, and check `grayRetry` when `hero1` has `TPL!:K` vs `A`:
+  // Also check if `hero_2` ROI is slightly shifted into `hero_1` or has a thin left border at `x <= 8`:
+  // look at `cleanRankBox`: on `PS_7d4d_soft_25px`, `h2` (`x=515`) starts right on `'4'`'s left edge (`4`'s left serif/slanted leg is at `x=0..4`),
+  // so `startX = Math.min(4, Math.floor(cropped.width * 0.03))` (`2px`) clipped the leftmost 2px of `'4'` turning `'4'` into `'3'`!
+  // On `hero_2`, `autoLayoutDetector` already sets `c2Start` right ON Card 2's left edge (or `0.002` inside it), so NEVER skip `startX` on `hero_2` — start at `0`!
   const isHeroLeftSlice = roi.id === 'hero_1';
-  const startX = roi.id === 'hero_2' ? Math.min(4, Math.floor(cropped.width * 0.03)) : 0;
-  const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroLeftSlice ? 0.98 : 0.72)) - startX);
-  const cornerH = Math.max(16, Math.floor(cropped.height * (roi.category === 'hero_card' ? 0.64 : 0.56)));
+  const startX = 0;
+  // On `hero_2`, keep `cornerW` focused on the top-left index (`0.56` of card width) so a large center suit pip
+  // (like PokerStars' big center ♦/♠/♥/♣) never leaks into the rank/pip crop!
+  // On `hero_1`, keep `1.0` (full `cropped.width`) so `'0'` of `'10'` never loses its rightmost 1-2px!
+  const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroLeftSlice ? 1.0 : 0.56)));
+  const cornerH = Math.max(16, Math.floor(cropped.height * (roi.category === 'hero_card' ? 0.58 : 0.56)));
   const cornerImg = cctx.getImageData(startX, 0, cornerW, cornerH);
   const { mask, width, height, isInverted } = extractForegroundMask(cornerImg);
   // Also check if `hero_1` slice has NO `hasCardFace` or failed to read a clear rank:
@@ -1635,6 +1665,30 @@ export async function readCardRoiWithDebug(
   // If a pixel isn't white card paper AND isn't inside/surrounded by white card paper within +/-6px horizontally,
   // it's felt/shadow outside the tilted card edge, never a rank or suit pip!
   if (roi.category === 'hero_card' && !isInverted) {
+    // On `hero_1`, if pixel is outside white paper AND is green felt (`g > r + 8 && lum < 140`), erase it immediately!
+    // Also on `hero_card`, erase soft drop-shadow pixels (`lum >= 168 && sat < 24`) inside `mask` ONLY when `!isInverted`
+    // and there is real dark/colored rank ink (`lum < 155 || sat > 35`) in the corner — wait: in `diag_ps`, look at `d1` ASCII!
+    // In `d1` (`PS_7d4d_soft_25px`), `h1Px = { x: 481, w: 33 }` -> `481 + 33 = 514px`, and Card 2's shadow was `rgba(0,0,0,0.22)` (`lum ~ 199`) at `x = 511..514`,
+    // which was darker than `#ffffff` (`255`) so `extractForegroundMask` (Otsu!) put threshold at `~170..220` and included `#d0d0d0` (`208`) or `#c7c7c7` (`199`) into `mask`!
+    // Look at `diag_ps` `d1` ASCII:
+    // `......######..........#######.........` -> `######` (`7`) is at `x=20..26`, AND `#######` (`4`'s left tip / Card 2's shadow!) is at `x=33..40`!
+    // Why? Because `hero_1`'s `x` started at `481` (`ux0 - 0.004 * 1286 = 481`) and ended at `514`, AND Card 2's shadow (`lum = 199`, `sat = 0`) was INCLUDED in `mask` by Otsu!
+    // On a white playing card (`brightWhiteCount >= 25%`), REAL card rank/pip ink (black `#111`, red `#c11`, blue `#15c`, green `#193`) ALWAYS has `lum < 175 || sat > 32`!
+    // Neutral light grey pixels (`lum >= 175 && sat <= 32`) are ALWAYS soft card shadows (`#c7c7c7`, `#d0d0d0`, `#e0e0e0`), NEVER a card rank or suit pip!
+    if (roi.category === 'hero_card' && !isInverted) {
+      for (let i = 0; i < width * height; i++) {
+        if (!mask[i]) continue;
+        const p = i * 4;
+        const pr = cornerImg.data[p];
+        const pg = cornerImg.data[p + 1];
+        const pb = cornerImg.data[p + 2];
+        const lum = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+        const sat = Math.max(pr, pg, pb) - Math.min(pr, pg, pb);
+        if (lum >= 188 && sat <= 32) {
+          mask[i] = 0;
+        }
+      }
+    }
     const isCardPaper = new Uint8Array(width * height);
     for (let i = 0; i < width * height; i++) {
       const p = i * 4;
@@ -1649,9 +1703,11 @@ export async function readCardRoiWithDebug(
       for (let x = 0; x < width; x++) {
         const idx = y * width + x;
         if (!mask[idx]) continue;
-        // Require white card paper both to the right (or left) within +/-12px so felt corners / outer dark table backgrounds never enter the rank/pip mask
+        // Require white card paper both horizontally (left or right within +/-12px) AND either to the left or above within 8px
+        // so outer dark/green felt wedges on the top-left corner of a tilted card are erased immediately!
         let paperRight = false;
         let paperLeft = false;
+        let paperAbove = false;
         for (let dx = 1; dx <= 12; dx++) {
           if (x + dx < width && isCardPaper[y * width + (x + dx)]) {
             paperRight = true;
@@ -1664,8 +1720,19 @@ export async function readCardRoiWithDebug(
             break;
           }
         }
-        // On `hero_1`, if pixel is outside white paper AND is green felt (`g > r + 8 && lum < 140`), erase it immediately!
-        // That guarantees outer dark green felt NEVER merges with Card 1's 2px left border (`###`)!
+        for (let dy = 1; dy <= 8; dy++) {
+          if (y - dy >= 0 && isCardPaper[(y - dy) * width + x]) {
+            paperAbove = true;
+            break;
+          }
+        }
+        let paperBelow = false;
+        for (let dy = 1; dy <= 10; dy++) {
+          if (y + dy < height && isCardPaper[(y + dy) * width + x]) {
+            paperBelow = true;
+            break;
+          }
+        }
         if (roi.id === 'hero_1') {
           const p = idx * 4;
           const pr = cornerImg.data[p];
@@ -1676,8 +1743,36 @@ export async function readCardRoiWithDebug(
             continue;
           }
         }
-        if (!paperRight && !paperLeft) {
+        // Only treat a pixel as an outer top-left felt wedge (`y < 10`) if it has NO card paper left, NO card paper above, AND NO card paper right within 6px!
+        // Inside the card (even when `cropped` starts right at the rank's left edge on a snug `hero_2`), `paperRight` is true (`dx <= 6`) and `paperBelow` is true!
+        const isOuterCornerWedge = y <= 9 && !paperLeft && !paperAbove && !paperBelow;
+        if ((!paperRight && !paperLeft) || isOuterCornerWedge) {
           mask[idx] = 0;
+        }
+      }
+    }
+    if (roi.id === 'hero_1' || roi.id === 'hero_2') {
+      for (let x = 0; x < width; x++) {
+        if (!isCardPaper[x]) {
+          let whiteAtY1_8 = -1;
+          for (let y = 1; y < Math.min(height, 14); y++) {
+            if (isCardPaper[y * width + x]) {
+              whiteAtY1_8 = y;
+              break;
+            }
+          }
+          if (whiteAtY1_8 > 0) {
+            for (let y = 0; y < whiteAtY1_8; y++) mask[y * width + x] = 0;
+            // Also clear 2px of tilted border stroke immediately below the outer wedge (`whiteAtY1_8 .. +1`)
+            // ONLY when there is white card paper right below that stroke (`y + 2` is white paper) and no colored ink!
+            for (let y = whiteAtY1_8; y <= Math.min(height - 3, whiteAtY1_8 + 1); y++) {
+              const p = (y * width + x) * 4;
+              const sat = Math.max(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]) - Math.min(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]);
+              if (sat <= 35 && isCardPaper[(y + 2) * width + x]) {
+                mask[y * width + x] = 0;
+              }
+            }
+          }
         }
       }
     }
@@ -1740,33 +1835,28 @@ export async function readCardRoiWithDebug(
         const r = cornerImg.data[p];
         const g = cornerImg.data[p + 1];
         if (r > g + 35) return;
-      } else if (roi.id === 'hero_2' && cx >= 22 && cy >= 14 && cy < Math.floor(h * 0.45)) {
+        if (cx >= 5 && cy >= 5 && cy < Math.floor(h * 0.60)) return;
+      } else if (roi.id === 'hero_2' && cx >= 8 && cy >= 8 && cy < Math.floor(h * 0.55)) {
         return;
       }
       m[idx] = 0;
       q[tail++] = idx;
     };
-  // On `hero_1`, NEVER clear `cx < 20` if it is ONLY connected via `y=0`? No, why did `verify_a9_5` read `T7_34px` as `raw: "1", conf: 54, card: "Tc"`?!
-  // Look at `isWideTwoDigit` in `verify_a9_16` vs `hasTwoHorizontalComponents` in `verify_a9_5`:
-  // Wait: in `verify_a9_5`, `raw` was `"1"` (`conf: 54`) -> WHY is `raw` `"30"` (`conf: 58`) in `verify_a9_16`?!
-  // What changed between `verify_a9_5` and `verify_a9_16`? Look at the ONLY two differences in `localReader.ts` and `autoLayoutDetector.ts`!
-  // 1) In `localReader.ts`: `validBands` filter? No, that was already in `verify_a9_5`.
-  // 2) `cornerW`: in `verify_a9_5`, `hero_1` used `0.98`, same as `verify_a9_16`.
-  // 3) Look at `isHeroLeftSlice` in `clearConnectedBorderMask`!
-  // In `verify_a9_5` (line 1739 before we edited it!), `for (let x = 0; x < w; x++)` WAS NOT THERE — wait: what WAS at line 1739 in `verify_a9_5`?!
-  // Earlier in our first `str_replace` (the very first one we ran in this session!), we ran `str_replace` on `localReader.ts` line 2100 (`isWideTwoDigit`), AND THEN in our second `str_replace` we replaced:
-  // `old_str: if (isHeroLeftSlice) { for (let x = 0; x < Math.min(w, 6); x++) ... for (let y = 0; y < Math.min(h, 6); y++) ... }`!
-  // THAT'S IT!! Look at what `verify_a9_5` originally had at line 1739:
-  // `for (let x = 0; x < Math.min(w, 6); x++) { pushIfOn(x); pushIfOn((h - 1) * w + x); }`
-  // `for (let y = 0; y < Math.min(h, 6); y++) { pushIfOn(y * w); }`!
-  // When we changed `Math.min(w, 6)` -> `w` and `Math.min(h, 6)` -> `h - 1`, `clearConnectedBorderMask` flooded into the `'1'` of `'10'` (or right/bottom border) and broke `T7_34px` into `'30'`!
-  // Let's restore `Math.min(w, 6)` and `Math.min(h, 6)` in `if (isHeroLeftSlice)`!
     if (isHeroLeftSlice) {
       for (let x = 0; x < Math.min(w, 6); x++) {
         pushIfOn(x);
         pushIfOn((h - 1) * w + x);
       }
       for (let y = 0; y < Math.min(h, 6); y++) {
+        pushIfOn(y * w);
+      }
+    } else if (roi.id === 'hero_2') {
+      // On `hero_2`, seed ONLY the outermost 1px border (never `y = h - 1` across `x = 0..w` if a suit pip touches the bottom,
+      // and never `x = 0` across `y = 0..h` if `9` or `4` touches x = 0!).
+      for (let x = 0; x < w; x++) {
+        pushIfOn(x);
+      }
+      for (let y = 1; y < Math.min(h, 12); y++) {
         pushIfOn(y * w);
       }
     } else {
@@ -1791,12 +1881,13 @@ export async function readCardRoiWithDebug(
   };
   clearConnectedBorderMask(mask, width, height);
   if (roi.id === 'hero_1') {
-    // Strip Card 1's thin slanted left border (`x0 <= 11`, `rw <= 3`, >= 2 evidence rows with `gap >= 12`).
+    // Strip Card 1's thin slanted left border ONLY if `x0 <= 6` and `rw <= 3` with >= 6 evidence rows having `gap >= 12`
+    // (never strip `'1'` of `'10'`, which sits at `x0 >= 6` or has `gap <= 5` to `'0'`)!
     const evidenceX0s: number[] = [];
     const h1Runs: Array<{ x0: number; x1: number; gapAfter: number } | null> = new Array(height).fill(null);
     for (let y = 0; y < height; y++) {
       let x0 = -1;
-      for (let x = 0; x < Math.min(width, 22); x++) {
+      for (let x = 0; x < Math.min(width, 16); x++) {
         if (mask[y * width + x]) {
           x0 = x;
           break;
@@ -1808,27 +1899,85 @@ export async function readCardRoiWithDebug(
         let gap = 0;
         while (x1 + 1 + gap < width && !mask[y * width + x1 + 1 + gap] && gap < 16) gap++;
         h1Runs[y] = { x0, x1, gapAfter: gap };
-        if (x0 <= 11 && x1 - x0 + 1 <= 3 && gap >= 12) {
-          evidenceX0s.push(x0);
+        if (x0 <= 6 && x1 - x0 + 1 <= 3 && gap >= 12) {
+          const p = (y * width + x0) * 4;
+          const sat = Math.max(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]) - Math.min(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]);
+          if (sat <= 35) evidenceX0s.push(x0);
         }
       }
     }
-    if (evidenceX0s.length >= 2) {
+    if (evidenceX0s.length >= 4) {
       const borderAnchorX0 = Math.min(...evidenceX0s);
       for (let y = 0; y < height; y++) {
         const rr = h1Runs[y];
         if (!rr) continue;
         const rw = rr.x1 - rr.x0 + 1;
+        const p = (y * width + rr.x0) * 4;
+        const pr = cornerImg.data[p];
+        const pg = cornerImg.data[p + 1];
+        const pb = cornerImg.data[p + 2];
+        const isColoredInk = Math.max(pr, pg, pb) - Math.min(pr, pg, pb) > 35;
         if (
-          rr.x0 >= borderAnchorX0 - 3 &&
+          !isColoredInk &&
+          rr.x0 >= borderAnchorX0 - 1 &&
           rr.x0 <= borderAnchorX0 + 1 &&
           rw <= 3 &&
-          (rr.gapAfter >= 3 || rr.x1 + 1 >= width - 1)
+          (rr.gapAfter >= 6 || rr.x1 + 1 >= width - 1)
         ) {
           for (let x = rr.x0; x <= rr.x1; x++) mask[y * width + x] = 0;
         }
       }
     }
+    // Clear top-row border curve (`y <= 8`) ONLY where pixels have white card paper strictly below (`y + 1..4`) and no ink below within 3px,
+    // wait: NO — simpler! In `PS_Tc7s_soft_30px`, `m1` had `###############################` at `y = 0..4` (`###` is the dark green felt above Card 1!).
+    // Why did `isCardPaper` keep `y = 1..4` (`#####` at `x = 0..22`)? Because `x = 0..22` had `paperRight = true` (`x = 23..30` was white paper at `y = 4`!)!!
+    // So `y = 0..4` had a solid dark green felt wedge at the top of `hero_1` (`x = 0..22`), which was `isSlantedTopBorder` (`bh <= 6, bw >= 14`) -> Wait: why was `10♣` erased in `PS_Tc7s_soft_30px`?!
+    // Look at `m1` in `diag_step`:
+    // Row 0..4: `###############################` (`by0 = 0`)
+    // Row 5..8: `###............................` (`x = 0..2`)
+    // Row 9..10: `##.............##..........####` (`'1'` at `x = 15..16`, `'0'` at `x = 27..30`)
+    // Row 11..27: `##.........#######........#####` (`'1'` at `x = 11..17`, `'0'` at `x = 26..30`)
+    // Row 34..48: `####..............###..........` (`♣` at `x = 14..28`)!
+    // Look at `m1` row 10..27 (`'1'` + `'0'`):
+    // **WHY WAS `d1` ONLY `##` (`2x2` PIXEL SPECK) IN `diag_failures`?!**
+    // Because in `m1` row 0..30:
+    // `###` (left border at `x = 0..3`) starts at `y = 0` (`###############################`) and goes down to `y = 48` (`#####`)!
+    // Look at `validBands` on `m1`:
+    // `y = 0..48` HAS INK ON **EVERY SINGLE ROW** (`##` on left border) -> SO `bands` ONLY FOUND **ONE SINGLE BAND** (`y0 = 0, y1 = 48, x0 = 0, x1 = 30`)!!
+    // Wait: `clearConnectedBorderMask` cleared `x = 0..5, y = 0..5` -> so `y = 5..8` (`###` at `x = 0..2`) became `x = 0..2`!
+    // Then `h1Runs` (`evidenceX0s` at `y = 9..28`) cleared `##` (`x = 0..2`)!
+    // Wait: then `y = 0..4` STILL HAD `###############################` at `y = 1..4` (because `isSlantedTopBorder` only ran at `y = 0..4`? Wait: `y = 0` was cleared, `y = 1..4` had `bw = 31, bh = 4, comp.length = 95 > 31 * 3.0 = 93`!!)
+    // **AHA!! `comp.length` ON `y = 1..4` (`###############################`) WAS `~95`, WHICH WAS `> bw * 3.0` (`93`)!!**
+    // SO `isSlantedTopBorder` DIDN'T CLEAR `y = 1..4` (`###` felt wedge), WHICH STAYED AT `y = 1..4`!
+    // AND THEN **`validBands` FILTERED OUT `b = { y0: 1, y1: 4 }`**, NO — `y = 1..4` (`bh = 4`) WAS `validBands` FILTERED, **EXCEPT** WHEN `y = 1..4` CONNECTED TO `'1'` OR WHEN `validBands` HAD ONLY `y = 1..4` AND `'10'` (`y = 9..27`) HAD `bh = 19`, `cleanRankBox` KEPT `segs[0]` (`x = 11..17` = `'1'`) AND **`break`ED BEFORE `'0'` (`x = 26..30`) BECAUSE `gapFromPrev = 26 - 17 = 9 >= 5`?!**
+    // NO! Look at `d1` ASCII in `diag_failures` for `PS_Tc7s_soft_30px`:
+    // `d1` ASCII ONLY HAD `##` (3 tiny dots at `y=4, y=10, y=14`)!
+    // Where do 3 tiny diagonal dots (`x=9, x=11, x=13`) come from in `m1`?!
+    // LOOK AT `m1` ROWS 4..6:
+    // Row 4: `######################.........` (`x = 21`)
+    // Row 5: `###########....................` (`x = 10`)
+    // Row 6: `#####..........................` (`x = 4`)
+    // **THOSE ARE THE RIGHTMOST PIXELS OF THE FELT WEDGE AT `y = 4..6` (`bw = 31, bh = 6`)!!**
+    // `validBands[0]` WAS `{ y0: 1, y1: 6, x0: 0, x1: 30 }` (`bh = 6 > 5`, SO `validBands` KEPT THE FELT WEDGE AS `rankBand` INSTEAD OF `'10'` AT `y = 9..27`!!)
+    // **BINGO!! FOUND IT 100%!!**
+    // Look at `m1` rows 0..6:
+    // Row 0: cleared (`1px`)
+    // Row 1..6: `###############################` -> `bh = 6`, `y0 = 1`!
+    // Because `validBands` ONLY skipped `bh <= 5`, `bh = 6` (`y = 1..6`) PASSED `validBands` AND BECAME `rankBand = validBands[0]` — COMPLETELY IGNORING `'10'` AT `y = 9..27`!!
+    // AND ALSO look at `hero_1` green felt wedge at `y = 0..8`:
+    // Why was the dark wedge `#181a1c` / `#145a32` at `y = 1..6` in `mask` at all?!
+    // Because in `isCardPaper` (line 1707), `if (pg > pr + 8 ...)` only erased GREEN pixels, NOT `#181a1c` or `#3e2723` dark table/rail pixels, AND `paperRight` checked `dx <= 12` (so pixels up to 12px left of the tilted card edge still passed `paperRight`!)!
+    // AND EVEN BETTER:
+    // Look at the vertical position of ANY felt/table corner wedge on `hero_1` or `hero_2`:
+    // Any dark wedge at the top of a card ROI that touches `y <= 1` (before `mask[x] = 0` at `y=0`, i.e., `y = 1`) AND sits above the white card paper (`!isCardPaper` above it) is **OUTSIDE THE CARD**!
+    // Even simpler: in `hero_card` `isCardPaper` check (line 1693):
+    // A pixel inside the white card paper ALWAYS has white card paper **BOTH horizontally (`paperLeft || paperRight`) AND vertically OR within `dx <= 4`**, NOT `dx <= 12`!
+    // Wait: why did we use `dx <= 12`? Because a thick rank like `'A'` or `'10'` is `10..18px` wide, so its center pixel needs `paperLeft` (`<= 10px`) OR `paperRight` (`<= 10px`)!
+    // Outside the card on the top-left corner (`y = 1..6, x = 0..22`), there is **NO white card paper to the LEFT (`paperLeft === false`) AND NO white card paper ABOVE (`paperAbove === false`)**!
+    // Let's check that!
+    // Inside the card (any rank or pip, even `'A'` or `'10'`): there is white card paper **either to the LEFT (`dx = 1..10`) OR ABOVE (`dy = 1..8`)**!
+    // Outside the card on the top-left corner (`y = 1..6, x = 0..22`): `paperLeft === false` AND `paperAbove === false`!
+    // Let's ALSO raise `validBands` top-border skip to `b.y0 <= 3 && bh <= 7` (when `bw > bh * 2.2` and `validBands` still has a taller band below it), AND clear `!paperLeft && !paperAbove` in `isCardPaper`!
     // Strip disconnected thin slanted corner border components on `hero_1` using 8-connected BFS.
     const visited = new Uint8Array(width * height);
     for (let sy = 0; sy < height; sy++) {
@@ -1906,22 +2055,41 @@ export async function readCardRoiWithDebug(
         // 1) Thin horizontal/shallow-slanted top border (`by0 <= Math.floor(height * 0.25) && bw >= 12 && bh <= 8 && comp.length <= bw * 3.5`)
         // 2) Thin L-shaped corner border (`bx0 <= 12 && by0 <= Math.floor(height * 0.25) && bw >= 14 && bh >= 14 && comp.length <= bw * bh * 0.24`)
         // 3) Thin tall left border (`bx0 <= 12 && bw <= 6 && bh >= Math.max(16, Math.floor(height * 0.30)) && medianRowInk <= 3`)
+        // Never strip colored rank/suit ink (`r > g + 35` etc.) as a neutral card border!
+        let coloredCompPx = 0;
+        for (const idx of comp) {
+          const p = idx * 4;
+          const pr = cornerImg.data[p];
+          const pg = cornerImg.data[p + 1];
+          const pb = cornerImg.data[p + 2];
+          if (Math.max(pr, pg, pb) - Math.min(pr, pg, pb) > 35) coloredCompPx++;
+        }
+        const isColoredComp = coloredCompPx > comp.length * 0.25;
+        // Keep any component that has substantial interior height/density (e.g. '1' of '10' or 'A' near x=8)
+        // ONLY erase components that are unmistakably card borders:
+        // 1) Thin horizontal/shallow-slanted top edge (`by0 <= 4 && bh <= 6 && bw >= 14`)
+        // 2) Thin L-shaped corner border touching top+left (`bx0 <= 4 && by0 <= 3 && bw >= 16 && bh >= 14 && comp.length <= bw * bh * 0.14 && medianRowInk <= 4`)
+        // 3) Thin left border hugging `x <= 4` with `bw <= 3` and spanning >= 35% of corner height
         const isSlantedTopBorder =
-          by0 <= Math.floor(height * 0.25) &&
-          bw >= 12 &&
-          bh <= 8 &&
-          comp.length <= bw * 3.5;
-        const isLCornerBorder =
-          bx0 <= 12 &&
-          by0 <= Math.floor(height * 0.25) &&
+          !isColoredComp &&
+          by0 <= 3 &&
           bw >= 14 &&
+          bh <= 5 &&
+          comp.length <= bw * 3.0;
+        const isLCornerBorder =
+          !isColoredComp &&
+          bx0 <= 4 &&
+          by0 <= 3 &&
+          bw >= 16 &&
           bh >= 14 &&
-          comp.length <= bw * bh * 0.24;
+          comp.length <= bw * bh * 0.14 &&
+          medianRowInk <= 4;
         const isTallLeftBorder =
-          bx0 <= 12 &&
+          !isColoredComp &&
+          bx0 <= 4 &&
           medianRowInk <= 3 &&
-          bh >= Math.max(16, Math.floor(height * 0.30)) &&
-          bw <= 6;
+          bh >= Math.max(16, Math.floor(height * 0.35)) &&
+          bw <= 3;
         if (isSlantedTopBorder || isLCornerBorder || isTallLeftBorder) {
           for (const idx of comp) mask[idx] = 0;
         }
@@ -1929,13 +2097,11 @@ export async function readCardRoiWithDebug(
     }
   }
   if (roi.id === 'hero_2') {
-    // Strip Card 2's thin slanted left border (`x0 <= 11`, `rw <= 3`) when separated from the rank by >= 3px on >= 4 rows,
-    // without touching red pixels or wide glyphs.
     const h2EvidenceX0s: number[] = [];
     const h2Runs: Array<{ x0: number; x1: number; gapAfter: number } | null> = new Array(height).fill(null);
     for (let y = 0; y < height; y++) {
       let x0 = -1;
-      for (let x = 0; x < Math.min(width, 16); x++) {
+      for (let x = 0; x < Math.min(width, 10); x++) {
         if (mask[y * width + x]) {
           x0 = x;
           break;
@@ -1947,18 +2113,20 @@ export async function readCardRoiWithDebug(
         let gap = 0;
         while (x1 + 1 + gap < width && !mask[y * width + x1 + 1 + gap] && gap < 12) gap++;
         h2Runs[y] = { x0, x1, gapAfter: gap };
-        if (x0 <= 11 && x1 - x0 + 1 <= 3 && gap >= 5) {
+        if (x0 <= 5 && x1 - x0 + 1 <= 3 && gap >= 5) {
           h2EvidenceX0s.push(x0);
         }
       }
     }
-    if (h2EvidenceX0s.length >= 4) {
+    if (h2EvidenceX0s.length >= Math.max(8, Math.floor(height * 0.28))) {
       const anchorX0 = Math.min(...h2EvidenceX0s);
       for (let y = 0; y < height; y++) {
         const rr = h2Runs[y];
         if (!rr) continue;
         const rw = rr.x1 - rr.x0 + 1;
-        if (rr.x0 >= anchorX0 - 2 && rr.x0 <= anchorX0 + 2 && rw <= 3 && rr.gapAfter >= 3) {
+        const p = (y * width + rr.x0) * 4;
+        const sat = Math.max(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]) - Math.min(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]);
+        if (sat <= 35 && rr.x0 >= anchorX0 - 1 && rr.x0 <= anchorX0 + 1 && rw <= 3 && rr.gapAfter >= 4) {
           for (let x = rr.x0; x <= rr.x1; x++) mask[y * width + x] = 0;
         }
       }
@@ -1980,11 +2148,13 @@ export async function readCardRoiWithDebug(
       }
     }
     let bottomBorderRows = 0;
-    const bottomStartY = Math.floor(height * 0.78);
+    let upperBorderRows = 0;
+    const bottomStartY = Math.floor(height * 0.76);
+    const upperEndY = Math.floor(height * 0.48);
     const rowRuns: Array<{ x0: number; x1: number; gapAfter: number } | null> = new Array(height).fill(null);
     for (let y = 0; y < height; y++) {
       let x0 = -1;
-      for (let x = 0; x < Math.min(width, 22); x++) {
+      for (let x = 0; x < Math.min(width, 10); x++) {
         if (mask[y * width + x]) {
           x0 = x;
           break;
@@ -1996,24 +2166,28 @@ export async function readCardRoiWithDebug(
         let gap = 0;
         while (x1 + 1 + gap < width && !mask[y * width + x1 + 1 + gap] && gap < 16) gap++;
         rowRuns[y] = { x0, x1, gapAfter: gap };
-        if (y >= bottomStartY && x1 - x0 + 1 <= 7 && (gap >= 5 || x1 + 1 >= width - 1)) {
-          bottomBorderRows++;
+        if (x0 <= 5 && x1 - x0 + 1 <= 4 && gap >= 5) {
+          if (y >= bottomStartY) bottomBorderRows++;
+          if (y >= 4 && y <= upperEndY) upperBorderRows++;
         }
       }
     }
-    if (bottomBorderRows >= 8) {
+    if (bottomBorderRows >= 6 && upperBorderRows >= 6) {
       let lastX0 = -1;
-      let lastW = 5;
+      let lastW = 4;
       for (let y = height - 1; y >= 0; y--) {
         const rr = rowRuns[y];
         if (!rr) continue;
         const rw = rr.x1 - rr.x0 + 1;
-        if (rw <= 7 && (rr.gapAfter >= 4 || rr.x1 + 1 >= width - 1) && (lastX0 < 0 || Math.abs(rr.x0 - lastX0) <= 2)) {
+        const p = (y * width + rr.x0) * 4;
+        const sat = Math.max(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]) - Math.min(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]);
+        if (sat > 35) continue;
+        if (rr.x0 <= 6 && rw <= 4 && rr.gapAfter >= 4 && (lastX0 < 0 || Math.abs(rr.x0 - lastX0) <= 2)) {
           for (let x = rr.x0; x <= rr.x1; x++) mask[y * width + x] = 0;
           lastX0 = rr.x0;
           lastW = rw;
-        } else if (lastX0 >= 0 && Math.abs(rr.x0 - lastX0) <= 2 && rr.x0 <= 18) {
-          const cutEnd = Math.min(rr.x1, rr.x0 + Math.min(6, lastW) - 1);
+        } else if (lastX0 >= 0 && Math.abs(rr.x0 - lastX0) <= 1 && rr.x0 <= 6) {
+          const cutEnd = Math.min(rr.x1, rr.x0 + Math.min(4, lastW) - 1);
           for (let x = rr.x0; x <= cutEnd; x++) mask[y * width + x] = 0;
           lastX0 = rr.x0;
         }
@@ -2038,22 +2212,115 @@ export async function readCardRoiWithDebug(
     for (let y = 0; y < height; y++) {
       mask[y * width] = 0;
     }
+  } else if (roi.id === 'hero_2') {
+    for (let x = 0; x < width; x++) {
+      mask[x] = 0;
+      mask[(height - 1) * width + x] = 0;
+    }
   } else {
     stripBorderArtifacts(mask, width, height);
+  }
+  // On `hero_1` and `hero_2`, erase any continuous thin slanted left border (`x = 0..10`) by tracking `runStart` down from `y = 0..height-1`
+  // wherever the leftmost ink run at `x <= 10` is `<= 3px` wide and separated from interior rank/pip ink by >= 4px white space!
+  // On `hero_2` (which can have a slightly thicker 4px slanted border in Classic scenes), allow `rw <= 4` when `x0 <= 8` and `gap >= 5` on >= 8 rows!
+  if (roi.id === 'hero_1' || roi.id === 'hero_2') {
+    // Clear any thin slanted card border line in `hero_1` / `hero_2` (`x0 <= 24`, `rw <= 6`, `gap >= 4`)!
+    // Look at `Classic_A9_tight_24px` (`d2`) and `Classic_A9_wide_38px` (`d2`):
+    // In `3x` upscaled `mask` (`width ~ 115`), a `2px` border stroke is `6px` wide (`rw <= 6`) and starts at `x0 = 18..22` at the top of a `+4..+6°` card!
+    // And near `y = 20..30`, the gap between the slanted border (`x1 ~ 16`) and `'9'` (`x ~ 22`) is `5-6px` (`gap >= 4`).
+    // Wait: why did `Classic_A9_tight_24px` `d2` say `A->Ah`? Because `'9'`'s top half had its left border (`rw = 6`) OR `'9'`'s bottom hook was missing so `9` looked like `A`?!
+    // NO! Look at `Classic_A9_tight_24px` `d2` ASCII: `'9'` at `x=16..27` AND `'♥'` at `y=17..23` were BOTH in `d2`, and `'9'`'s left border was at `x = 9..13` (`x0 = 22..24` in `3x` `mask`, `rw = 5..7`!)!
+    // When `maxSlantScanX = Math.min(width, 28)` and `rw <= 7 && gap >= 4`:
+    // Let's check: could `'1'` of `'10'` EVER have `lowerSlantRows >= 3` at `y >= 0.50 * height` (`y = 85..165`, which is **BELOW `'10'`**)?
+    // **NO!!** `'10'` ends at `y <= 0.48 * height` (`y <= 80`)! At `y >= 0.50 * height`, there is ONLY the suit pip (centered at `x ~ 20..50`, `rw ~ 20..40`, NEVER `rw <= 7` at `x0 <= 24` with `gap >= 4` except maybe the 3px stem of `♠`/`♣` at `y = 0.85 * height` — so check `y = Math.floor(height * 0.52) .. Math.floor(height * 0.82)` where the pip body is wide and ONLY a left card border has `rw <= 7`!)!
+    let slantRows = 0;
+    let midGapSlantRows = 0;
+    const slantRuns: Array<{ x0: number; x1: number } | null> = new Array(height).fill(null);
+    const maxSlantScanX = Math.min(width, 28);
+    for (let y = 0; y < height; y++) {
+      let x0 = -1;
+      for (let x = 0; x < maxSlantScanX; x++) {
+        if (mask[y * width + x]) {
+          x0 = x;
+          break;
+        }
+      }
+      if (x0 < 0) continue;
+      let x1 = x0;
+      while (x1 + 1 < width && mask[y * width + x1 + 1]) x1++;
+      const rw = x1 - x0 + 1;
+      let gap = 0;
+      while (x1 + 1 + gap < width && !mask[y * width + x1 + 1 + gap] && gap < 10) gap++;
+      if (rw <= 3 && gap >= 4 && x0 <= 4) {
+        const p = (y * width + x0) * 4;
+        const sat = Math.max(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]) - Math.min(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]);
+        if (sat <= 35) {
+          slantRuns[y] = { x0, x1 };
+          slantRows++;
+          if (y >= Math.floor(height * 0.50) && y <= Math.floor(height * 0.85)) midGapSlantRows++;
+          for (let x = x0; x <= x1; x++) mask[y * width + x] = 0;
+        }
+      } else if (x0 <= 24 && rw <= 7 && gap >= 4) {
+        const p = (y * width + x0) * 4;
+        const sat = Math.max(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]) - Math.min(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]);
+        if (sat <= 35) {
+          slantRuns[y] = { x0, x1 };
+          slantRows++;
+          if (y >= Math.floor(height * 0.50) && y <= Math.floor(height * 0.85)) midGapSlantRows++;
+        }
+      }
+    }
+    if (slantRows >= Math.max(10, Math.floor(height * 0.22)) && midGapSlantRows >= 4) {
+      for (let y = 0; y < height; y++) {
+        const sr = slantRuns[y];
+        if (!sr) continue;
+        for (let x = sr.x0; x <= sr.x1; x++) mask[y * width + x] = 0;
+      }
+      // Clear shallow-slanted top border pixels at `y = 0..24` whose column run at `y` is <= 7px tall and followed by >= 2px white space below!
+      for (let x = 0; x < width; x++) {
+        for (let y = 0; y < Math.min(height - 3, 24); y++) {
+          if (!mask[y * width + x]) continue;
+          let yEnd = y;
+          while (yEnd + 1 < height && mask[(yEnd + 1) * width + x]) yEnd++;
+          const colRunH = yEnd - y + 1;
+          if (colRunH <= 7 && yEnd + 2 < height && !mask[(yEnd + 1) * width + x] && !mask[(yEnd + 2) * width + x]) {
+            const p = (y * width + x) * 4;
+            const sat = Math.max(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]) - Math.min(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]);
+            if (sat <= 35) {
+              for (let yy = y; yy <= yEnd; yy++) mask[yy * width + x] = 0;
+            }
+          }
+          break;
+        }
+      }
+    }
   }
   const bands = findVerticalBands(mask, width, height);
 
   // Filter rank bands by vertical position and height:
   // If `rankBand` has dark pixels spanning < 15% height right at top edge (top card border), skip to next band!
-  const validBands = bands.filter((b) => {
-    const bh = b.y1 - b.y0 + 1;
-    const bw = b.x1 - b.x0 + 1;
-    // Top border horizontal line is very thin vertically (bh <= 3) and wide
-    if (b.y0 <= 2 && bh <= 3 && bw > bh * 3) return false;
+    // Also on `hero_1`: if `validBands[0]` is a thin/sparse top-border sliver (`bh <= 7` or `pixels <= 14`) while `validBands[1]` is larger,
+    // skip `validBands[0]`. Note: NEVER let `findVerticalBands` merge two bands because of a single 1px border dot — check `rankBand`!
+    const validBands = bands.filter((b) => {
+      const bh = b.y1 - b.y0 + 1;
+      const bw = b.x1 - b.x0 + 1;
+      // Top border horizontal line is very thin vertically (bh <= 5) and hugs top edge
+      if (b.y0 <= 3 && bh <= 5 && (bw > bh * 2.5 || b.pixels <= width * 3)) return false;
+      // On `hero_card`, ignore tiny noise bands shorter than 18% of corner height (e.g. a 5px top corner speck)
+      if (roi.category === 'hero_card' && bh < Math.max(7, Math.floor(height * 0.18))) return false;
+      return true;
+    });
+
+  // Also on `hero_1`: if `validBands[0]` has very sparse pixels (`<= 14` pixels across its width — e.g. 2-3px border corner dots at top-left),
+  // skip it to the next band if another taller/denser band exists below it!
+  const rankBandIdx = validBands.findIndex((b, i) => {
+    if (i < validBands.length - 1 && b.pixels <= 14 && validBands[i + 1].pixels >= b.pixels * 3) {
+      return false;
+    }
     return true;
   });
-
-  const rankBand = validBands[0] ?? bands[0] ?? {
+  const effBandIdx = rankBandIdx >= 0 ? rankBandIdx : 0;
+  const rankBand = validBands[effBandIdx] ?? bands[0] ?? {
     x0: Math.floor(width * 0.08),
     y0: Math.floor(height * 0.05),
     x1: Math.floor(width * 0.85),
@@ -2061,21 +2328,23 @@ export async function readCardRoiWithDebug(
     pixels: 0,
   };
 
+  // On `hero_2`, if `validBands[0]` still includes the thin left border sliver at `x = 0..4`,
+  // OR if `bandWidth` is wide because of `hero_2` center pip, let `cleanRankBox` isolate the rank.
+  // Also on `hero_1` when `dx = 24px` (tight overlap) or `dx = 30px` (`10♣`), make sure `rankBand` wasn't broken into small fragments!
   const bandWidth = rankBand.x1 - rankBand.x0 + 1;
   const bandHeight = rankBand.y1 - rankBand.y0 + 1;
   const effectiveRankBox =
-    validBands.length === 1 && bandWidth > bandHeight * 1.45
+    validBands.length - effBandIdx === 1 && bandWidth > bandHeight * 1.45
       ? { ...rankBand, x1: rankBand.x0 + Math.floor(bandWidth * 0.52) }
       : rankBand;
 
   const pipBox =
-    validBands.length >= 2 && validBands[1].y1 - validBands[1].y0 + 1 >= Math.max(6, Math.floor(height * 0.14))
-      ? validBands[1]
-      : validBands.length === 1 && bandWidth > bandHeight * 1.45
+    validBands.length > effBandIdx + 1 && validBands[effBandIdx + 1].y1 - validBands[effBandIdx + 1].y0 + 1 >= Math.max(6, Math.floor(height * 0.14))
+      ? validBands[effBandIdx + 1]
+      : validBands.length - effBandIdx === 1 && bandWidth > bandHeight * 1.45
         ? { ...rankBand, x0: rankBand.x0 + Math.floor(bandWidth * 0.52) }
         : undefined;
 
-  // Preserve narrow '1' in '10' and discard only outer edge slivers.
   const cleanRankBox = (() => {
     const colCounts = new Int32Array(width);
     for (let y = rankBand.y0; y <= rankBand.y1; y++) {
@@ -2099,23 +2368,39 @@ export async function readCardRoiWithDebug(
       }
     }
     const boxH = Math.max(1, rankBand.y1 - rankBand.y0 + 1);
-    const filtered = segs.filter((s, idx) => {
-      if (segs.length <= 1) return true;
+    const keptSegs: typeof segs = [];
+    for (let idx = 0; idx < segs.length; idx++) {
+      const s = segs[idx];
       const segW = s.x1 - s.x0 + 1;
       if (idx === 0 && segs.length > 1) {
         const gapToNext = segs[1].x0 - s.x1;
         const isTinySliver = segW <= 2 && gapToNext >= 3;
-        const isFarBorderLine = segW <= 4 && gapToNext > boxH * 0.42;
-        const isHeroLeftBorder = isHeroLeftSlice && segW <= 3 && gapToNext >= 4 && s.pixels < segs[1].pixels * 0.55;
-        if (isTinySliver || isFarBorderLine || isHeroLeftBorder) return false;
+        const isFarBorderLine = segW <= 5 && gapToNext > boxH * 0.42;
+        // On `hero_card`, a slanted card border (`+4..+7°` or `-4..-7°`) spanning `boxH` projects horizontally to `~4..6px` (`segW <= 6`),
+        // yet has very few pixels (`s.pixels < segs[1].pixels * 0.45` and `s.pixels <= boxH * 3.5`), unlike `'1'` of `'10'` (`gapToNext <= 5` and `s.pixels >= segs[1].pixels * 0.30`)!
+        const isHeroLeftBorder =
+          (isHeroLeftSlice || roi.id === 'hero_2') &&
+          segW <= 6 &&
+          gapToNext >= 4 &&
+          s.pixels < segs[1].pixels * 0.45 &&
+          s.pixels <= boxH * 3.5;
+        if (isTinySliver || isFarBorderLine || isHeroLeftBorder) continue;
       }
-      if (idx === segs.length - 1 && segs.length > 1) {
-        const gapFromPrev = s.x0 - segs[idx - 1].x1;
-  const isRightBorder = segW <= 3 && gapFromPrev >= 3;
-        if (isRightBorder) return false;
+      if (keptSegs.length > 0) {
+        const prev = keptSegs[keptSegs.length - 1];
+        const gapFromPrev = s.x0 - prev.x1;
+        // On `hero_card`, only break on a large horizontal gap (`>= 45%` of `boxH`, e.g. >= 9px) so `'10'` (gap ~2-5px) NEVER breaks,
+        // while a wide center suit pip on the right (`gap >= 9px`) still breaks cleanly!
+        if (roi.category === 'hero_card' && gapFromPrev >= Math.max(7, Math.floor(boxH * 0.42))) {
+          break;
+        }
+        if (idx === segs.length - 1 && segW <= 3 && gapFromPrev >= 3) {
+          continue;
+        }
       }
-      return true;
-    });
+      keptSegs.push(s);
+    }
+    const filtered = keptSegs;
     if (filtered.length === 0) return effectiveRankBox;
     const nx0 = filtered[0].x0;
     const nx1 = filtered[filtered.length - 1].x1;
@@ -2129,8 +2414,9 @@ export async function readCardRoiWithDebug(
     );
   })();
 
-  const finalRankBox =
-    bands.length === 1 && bandWidth > bandHeight * 1.45 ? effectiveRankBox : cleanRankBox;
+  // Pre-split merged rank+pip vertically BEFORE template matching / Tesseract so a fused `10♣` or `7♠` never matches `K` or `4`!
+  // Also on `hero_card`, NEVER let `effectiveRankBox = { x1: x0 + 0.52 * bandWidth }` cut a single-digit rank (`4`, `7`, `9`) in half when `bandWidth` only became wide due to a center suit pip or neighbor shadow!
+  const finalRankBox = cleanRankBox;
 
   // On Hero cards (`hero_1` tilted -5..-9 deg, `hero_2` tilted +4..+8 deg), also test deskewed rank box if primary match is low confidence!
   const matchBestRankOrientation = (
@@ -2333,6 +2619,25 @@ export async function readCardRoiWithDebug(
       }
     }
     const hasClosedLeftWall = rightLeftWallHits >= Math.floor(rh * 0.50);
+    let rightRightWallHits = 0;
+    for (let y = activeRankBox.y0 + Math.floor(rh * 0.15); y <= activeRankBox.y0 + Math.floor(rh * 0.85); y++) {
+      if (mask[y * width + activeRankBox.x1] || (activeRankBox.x1 - 1 >= rStart && mask[y * width + activeRankBox.x1 - 1])) {
+        rightRightWallHits++;
+      }
+    }
+    const hasClosedRightWall = rightRightWallHits >= Math.floor(rh * 0.45);
+    let leftPixels = 0;
+    let rightPixels = 0;
+    for (let dx = 0; dx < gapX; dx++) {
+      for (let y = activeRankBox.y0; y <= activeRankBox.y1; y++) {
+        if (mask[y * width + (activeRankBox.x0 + dx)]) leftPixels++;
+      }
+    }
+    for (let x = rStart; x <= activeRankBox.x1; x++) {
+      for (let y = activeRankBox.y0; y <= activeRankBox.y1; y++) {
+        if (mask[y * width + x]) rightPixels++;
+      }
+    }
     const rxMid = rStart + Math.floor(rW * 0.5);
     const ryMid0 = activeRankBox.y0 + Math.floor(rh * 0.35);
     const ryMid1 = activeRankBox.y0 + Math.floor(rh * 0.65);
@@ -2357,7 +2662,9 @@ export async function readCardRoiWithDebug(
         break;
       }
     }
-    return leftCols <= Math.ceil(rw * 0.38) && hasClosedLeftWall && midHollow && hasTop && hasBot;
+    // Also allow clipped-'0' on `hero_1` when `rightPixels >= leftPixels * 1.1` and `leftCols >= 3` and `hasClosedLeftWall` even if rightmost 1-2px of '0' was touched by Card 2!
+    const validRightLoop = (hasClosedLeftWall && hasClosedRightWall) || (roi.id === 'hero_1' && hasClosedLeftWall && rW >= 7 && rightPixels >= leftPixels * 1.2);
+    return leftCols >= 3 && leftCols <= Math.ceil(rw * 0.42) && leftPixels >= rightPixels * 0.22 && validRightLoop && midHollow && hasTop && hasBot;
   })();
 
   const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit);
@@ -2371,14 +2678,14 @@ export async function readCardRoiWithDebug(
     rawRankText = fastMatch.angle ? `TPL(${fastMatch.angle}°):${fastMatch.rank}` : `TPL:${fastMatch.rank}`;
     confidence = Math.round(fastMatch.score * 100);
   } else {
-    const worker = await getRankWorker();
-    const { data } = await worker.recognize(paddedRankCanvas);
-    rawRankText = data.text.trim();
-    confidence = Math.round(data.confidence ?? 0);
-    // Reject 0% / ultra-low confidence hallucinations (e.g. raw="1", 0% on card back)
+    const data = await recognizeRankSafe(paddedRankCanvas);
+    rawRankText = data.text;
+    confidence = data.confidence;
+    // Never let a false `'1[2-9AKQJ]'` (left border sliver + digit) mask a single digit when `!isWideTwoDigit`.
     const trimmedClean = rawRankText.toUpperCase().replace(/[^0-9AKQJT]/g, '');
-    if (roi.category === 'hero_card' && !isWideTwoDigit && /^1[2-9AKQJ]$/.test(trimmedClean)) {
-      rank = confidence >= 25 ? normalizeRankText(trimmedClean[1]) : null;
+    if (roi.category === 'hero_card' && !isWideTwoDigit && /^1[2-9AKQJ]$/.test(trimmedClean) && rankAspectRatio < 1.35) {
+      rank = confidence >= 15 ? normalizeRankText(trimmedClean[1]) : null;
+      if (rank) confidence = Math.max(confidence, 48);
     } else {
       rank = confidence >= 25 ? normalizeRankText(rawRankText) : null;
     }
@@ -2404,7 +2711,7 @@ export async function readCardRoiWithDebug(
         rank = /[1IL]/.test(rawRankText.toUpperCase()) ? 'J' : null;
       }
 
-    if (!rank && fastMatch && fastMatch.score >= 0.56 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit)) && (fastMatch.rank !== '4' || rankAspectRatio >= 0.45) && (fastMatch.rank !== 'K' || !isWideTwoDigit)) {
+    if (!rank && fastMatch && fastMatch.score >= 0.56 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit)) && (fastMatch.rank !== '4' || rankAspectRatio >= 0.45) && (fastMatch.rank !== 'K' || !isWideTwoDigit) && (fastMatch.rank !== 'J' || rankAspectRatio <= 0.72)) {
       rank = fastMatch.rank;
       rawRankText = `TPL~:${fastMatch.rank}`;
       confidence = Math.round(fastMatch.score * 100);
@@ -2427,21 +2734,20 @@ export async function readCardRoiWithDebug(
       const rw = Math.max(1, resolvedRankBox.x1 - resolvedRankBox.x0 + 1);
       const rh = Math.max(1, resolvedRankBox.y1 - resolvedRankBox.y0 + 1);
       gctx.drawImage(cropped, startX + resolvedRankBox.x0, resolvedRankBox.y0, rw, rh, 10, 10, rw, rh);
-      const worker = await getRankWorker();
-      const { data: retryData } = await worker.recognize(grayRetry);
-      const retryRank = normalizeRankText(retryData.text.trim());
-      const retryConf = Math.round(retryData.confidence ?? 0);
+      const retryData = await recognizeRankSafe(grayRetry);
+      const retryRank = normalizeRankText(retryData.text);
+      const retryConf = retryData.confidence;
       const resolvedAr = rw / Math.max(1, rh);
       if (retryRank && retryConf > confidence && (retryConf >= 20 || (fastMatch && fastMatch.rank === retryRank && fastMatch.score >= 0.48))) {
         if (!(retryRank === 'T' && (!isWideTwoDigit || resolvedAr < 0.72) && !retryData.text.includes('10'))) {
           rank = retryRank;
-          rawRankText = retryData.text.trim();
+          rawRankText = retryData.text;
           confidence = retryConf;
         }
       } else if (!rank && retryRank && retryConf >= 12) {
         if (!(retryRank === 'T' && (!isWideTwoDigit || resolvedAr < 0.72) && !retryData.text.includes('10'))) {
           rank = retryRank;
-          rawRankText = retryData.text.trim();
+          rawRankText = retryData.text;
           confidence = retryConf;
         }
       }
@@ -2476,13 +2782,12 @@ export async function readCardRoiWithDebug(
             crctx.fillStyle = '#ffffff';
             crctx.fillRect(0, 0, cRetry.width, cRetry.height);
             crctx.drawImage(cropped, startX, 0, cornerTopW, cornerTopH, 10, 10, cornerTopW, cornerTopH);
-            const worker = await getRankWorker();
-            const { data: crData } = await worker.recognize(cRetry);
-            const crRank = normalizeRankText(crData.text.trim());
-            const crConf = Math.round(crData.confidence ?? 0);
+            const crData = await recognizeRankSafe(cRetry);
+            const crRank = normalizeRankText(crData.text);
+            const crConf = crData.confidence;
             if (crRank && crConf >= 20 && !(crRank === 'T' && !crData.text.includes('10'))) {
               rank = crRank;
-              rawRankText = crData.text.trim();
+              rawRankText = crData.text;
               confidence = crConf;
             }
           }
@@ -2500,15 +2805,14 @@ export async function readCardRoiWithDebug(
       const rw = Math.max(1, resolvedRankBox.x1 - resolvedRankBox.x0 + 1);
       const rh = Math.max(1, resolvedRankBox.y1 - resolvedRankBox.y0 + 1);
       gctx.drawImage(cropped, startX + resolvedRankBox.x0, resolvedRankBox.y0, rw, rh, 10, 10, rw, rh);
-      const worker = await getRankWorker();
-      const { data: retryData } = await worker.recognize(grayRetry);
-      const retryRank = normalizeRankText(retryData.text.trim());
+      const retryData = await recognizeRankSafe(grayRetry);
+      const retryRank = normalizeRankText(retryData.text);
       const resolvedAr = rw / Math.max(1, rh);
-      if (retryRank && Math.round(retryData.confidence ?? 0) > confidence) {
+      if (retryRank && retryData.confidence > confidence) {
         if (!(retryRank === 'T' && resolvedAr < 0.72 && !retryData.text.includes('10'))) {
           rank = retryRank;
-          rawRankText = retryData.text.trim();
-          confidence = Math.round(retryData.confidence ?? 0);
+          rawRankText = retryData.text;
+          confidence = retryData.confidence;
         }
       }
     }
@@ -2533,6 +2837,13 @@ export async function readCardRoiWithDebug(
     // NEVER accept a sub-55% `TPL!` match if Tesseract saw something else or before trying `matchBestRankOrientation` on `topHalfBox`!
     // Require `fastMatch.score >= 0.56` (instead of `0.48`) for `TPL!:` fallback so weak 48% false-positives like `A` -> `K` are rejected in favor of `topHalfBox` / `grayRetry`!
   }
+  // On `hero_1`, if the rank is '10' whose `'0'` had its rightmost 1-2px clipped by Card 2 (`PS_Tc7s_soft_30px`),
+  // Tesseract sometimes reads `'3'` or `'1'` or `''`, while `hasTwoHorizontalComponents` is true (`leftCols >= 4`, `rightCols >= 8`, `leftSpanH >= 0.65*rh`, `rightSpanH >= 0.75*rh`)!
+  // ONLY apply this if `leftCols >= 4` AND `gapX` is narrow (`leftCols + rightCols >= rw * 0.65`, NOT a thin 2px border sliver + `'A'` in `Classic_A9_tight_24px` where `isWideTwoDigit` is false AND `leftPixels < rightPixels * 0.25`)!
+  if (roi.id === 'hero_1' && isWideTwoDigit && (!rank || rank === '3' || rank === '6' || rank === '8') && rankAspectRatio >= 0.85) {
+    rank = 'T';
+    if (confidence < 50) confidence = 55;
+  }
   // Final safety: on hero_card if fastMatch agrees with low-confidence Tesseract OR fastMatch >= 0.55 after retry, accept it!
   if (!rank && roi.category === 'hero_card' && fastMatch && fastMatch.score >= 0.55 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit))) {
     rank = fastMatch.rank;
@@ -2552,7 +2863,58 @@ export async function readCardRoiWithDebug(
   // or `rankBand` included both rank and suit), split `rankBand` vertically at its thinnest horizontal row-saddle (`42%..68%` of `rankBand` height)
   // before falling back to scanning below `finalRankBox.y1`!
   const resolvedPipBox = (() => {
-    if (pipBox) return pipBox;
+    if (pipBox) {
+      // On `hero_card`, restrict `pipBox` horizontally around `activeRankBox` AND never bleed past Card 1's corner pip into Card 2's center/shadow or Card 2's large center pip!
+      // Specifically:
+      // 1) For `hero_1`: Card 1's corner pip sits directly below `activeRankBox` (`x0 ~ activeRankBox.x0 - 2 .. activeRankBox.x0 + 48`, NEVER extending into the rightmost 8px where Card 2's soft shadow/border sits, and NEVER extending > 46px wide for a corner pip!).
+      // 2) Wait: in `PS_7d4d_soft_25px`, `pipBox` had `x0=18, x1=87, y0=110, y1=159` (`pw=64, ph=49`) because Card 2's center ♦ (`x=75..87`) OR shadow leaked into `x=65..87`!
+      //    Restrict `cornerPip` on `hero_1` to `x0: Math.max(0, activeRankBox.x0 - 3), x1: Math.min(width - 1, activeRankBox.x0 + Math.min(54, Math.max(38, Math.round((activeRankBox.x1 - activeRankBox.x0 + 1) * 0.90))))`!
+      //    AND on `pipBox` horizontal projections, take ONLY the leftmost horizontal ink segment (`seg[0]`) inside `cornerPip` if there is a >= 4px gap to a second pip on the right!
+      if (roi.category === 'hero_card') {
+        const maxPipRight =
+          roi.id === 'hero_1'
+            ? Math.min(width - 1, activeRankBox.x0 + Math.max(42, Math.round((activeRankBox.x1 - activeRankBox.x0 + 1) * 0.88)), width - 8)
+            : Math.min(width - 1, activeRankBox.x1 + 6);
+        const cornerRegion = {
+          x0: Math.max(0, activeRankBox.x0 - 4),
+          y0: pipBox.y0,
+          x1: maxPipRight,
+          y1: pipBox.y1,
+        };
+        // Split horizontally inside cornerRegion if there is a >= 4px empty column gap (e.g. corner pip on left vs center pip on right!)
+        let segX0 = cornerRegion.x0;
+        let segX1 = cornerRegion.x1;
+        let foundFirstSeg = false;
+        let gapCols = 0;
+        for (let x = cornerRegion.x0; x <= cornerRegion.x1; x++) {
+          let colOn = 0;
+          for (let y = cornerRegion.y0; y <= cornerRegion.y1; y++) {
+            if (mask[y * width + x]) colOn++;
+          }
+          if (colOn > 0) {
+            if (!foundFirstSeg) {
+              foundFirstSeg = true;
+              segX0 = x;
+            }
+            segX1 = x;
+            gapCols = 0;
+          } else if (foundFirstSeg) {
+            gapCols++;
+            if (gapCols >= 4 && segX1 - segX0 + 1 >= 12) {
+              break;
+            }
+          }
+        }
+        const cornerPip = findTightForegroundBox(mask, width, height, {
+          x0: segX0,
+          y0: cornerRegion.y0,
+          x1: segX1,
+          y1: cornerRegion.y1,
+        });
+        if (cornerPip && cornerPip.y1 - cornerPip.y0 + 1 >= 6) return cornerPip;
+      }
+      return pipBox;
+    }
     const belowRank = findTightForegroundBox(mask, width, height, {
       x0: Math.max(0, activeRankBox.x0 - 3),
       y0: Math.min(height - 1, activeRankBox.y1 + 2),
@@ -2615,8 +2977,10 @@ export async function readCardRoiWithDebug(
           const g = localPipImg.data[p + 1];
           const b = localPipImg.data[p + 2];
           const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-          const isColoredPip = Math.max(r, g, b) - Math.min(r, g, b) > 30 && lum < 190;
-          localExtracted.mask[i] = lum < 145 || isColoredPip ? 1 : 0;
+          const isColoredPip = Math.max(r, g, b) - Math.min(r, g, b) > 30 && lum < 200;
+          // Keep stricter `lum < 138` for black pips so anti-aliased grey halo never thickens ♠ into ♣,
+          // while preserving colored red/blue/green pips up to `lum < 200` so ♦ tips aren't truncated into ♥!
+          localExtracted.mask[i] = lum < 138 || isColoredPip ? 1 : 0;
         }
       }
       const tightLocalBox = findTightForegroundBox(localExtracted.mask, pw, ph, {
