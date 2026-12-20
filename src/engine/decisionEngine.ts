@@ -148,13 +148,16 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         : Math.max(bb, Number((snapshot.pot * 0.5).toFixed(2)))
       : 0;
   const effectiveMaxBet = Math.max(maxCurrentBet, inferredOpponentBet);
-  const toCall =
+  const rawToCall =
     actionBarToCall !== null
       ? Math.max(0, actionBarToCall)
       : Math.max(0, effectiveMaxBet - heroBet);
+  const heroStackForCap = hero?.stack ?? 100 * bb;
+  // Hero can NEVER have to call more than Hero's remaining stack (All-In cap), which prevents runaway phantom bet OCR from exploding pot odds to 96%!
+  const toCall = Math.min(rawToCall, heroStackForCap);
   const potTotal = Math.max(bb * 1.5, snapshot.pot);
   const effectiveStack = Math.min(
-    hero?.stack ?? 100 * bb,
+    heroStackForCap,
     activeOpponents.length > 0 ? Math.max(...activeOpponents.map((o) => o.stack)) : 100 * bb,
   );
   const spr = Number((effectiveStack / Math.max(bb, potTotal)).toFixed(2));
@@ -251,6 +254,9 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
   // ==================== PREFLOP LOGIC ====================
   if (street === 'preflop') {
     const combo = getComboNotation(snapshot.heroCards[0], snapshot.heroCards[1]);
+    const isSuited = snapshot.heroCards[0].suit === snapshot.heroCards[1].suit;
+    const hiRank = Math.max(RANK_VALUE[snapshot.heroCards[0].rank], RANK_VALUE[snapshot.heroCards[1].rank]);
+    const loRank = Math.min(RANK_VALUE[snapshot.heroCards[0].rank], RANK_VALUE[snapshot.heroCards[1].rank]);
     const openRange = getOpenRangeSet(heroPos);
     const vsPos = aggressorPosition ?? 'CO';
     const threeBetRange = getThreeBetRangeSet(heroPos, vsPos);
@@ -280,12 +286,12 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         sizingLabel = `${formatEur(sizingAmount)} (Iso-Raise)`;
         confidence = 'Alta';
         reasoning.push(`Presenza di ${limpers} limper: ${combo} ha valore per isolare preflop a ${formatEur(sizingAmount)}.`);
-      } else if (toCall <= bb * 0.6 && (RANK_VALUE[snapshot.heroCards[0].rank] >= 10 || snapshot.heroCards[0].suit === snapshot.heroCards[1].suit)) {
+      } else if (toCall <= bb * 1.1 && (isSuited || hiRank >= 10 || hiRank - loRank <= 2)) {
         action = 'CALL';
         sizingAmount = toCall;
         sizingLabel = `Call ${formatEur(toCall)}`;
         confidence = 'Media';
-        reasoning.push(`Ottime pot odds (${potOddsPct}%) per completare o vedere il flop con mano giocabile.`);
+        reasoning.push(`Ottime pot odds (${potOddsPct}%) per vedere il flop a basso costo con ${combo}.`);
       } else {
         action = toCall === 0 ? 'CHECK' : 'FOLD';
         sizingLabel = action === 'CHECK' ? 'Check' : 'Fold';
@@ -303,7 +309,11 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         if (aggTag === 'LAG' || aggTag === 'Maniac') {
           reasoning.push(`${primaryOpp?.name ?? 'Villain'} ha profilo aggressivo (${aggTag}): 3-bet per valore/isolamento altamente profittevole.`);
         }
-      } else if (callOpenRange.has(combo) || equityPct >= potOddsPct + 8) {
+      } else if (
+        callOpenRange.has(combo) ||
+        equityPct >= potOddsPct + 6 ||
+        (isSuited && toCall <= bb * 2.5 && (hiRank - loRank <= 3 || hiRank >= 11) && potOddsPct <= 38)
+      ) {
         action = 'CALL';
         sizingAmount = toCall;
         sizingLabel = `Call ${formatEur(toCall)}`;
@@ -434,6 +444,9 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         (handDesc.category >= 3 || (handDesc.category === 2 && equityPct >= 60) || (isTopPairOrOverpair && equityPct >= 68)) &&
         heroStack > toCall * 2;
 
+      // Made Straight / Flush / Full House+ (category >= 4) should NEVER fold unless pot odds are impossibly high vs a strictly stronger nutted board (4-to-a-flush without flush, etc.)
+      const hasMonsterMade = handDesc.category >= 4 && equityPct >= 45;
+
       if (canRaiseValue) {
         const raiseTo = Math.min(heroStack + heroBet, roundSize(maxCurrentBet * 2.8 + potTotal * 0.25));
         if (raiseTo >= heroStack * 0.75 || spr <= 1.5) {
@@ -448,9 +461,10 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         confidence = 'Alta';
         reasoning.push(`${handDesc.description} domina il range avversario (Equity ${equityPct}% vs ${requiredEquityPct}% richieste): rilancia per valore.`);
       } else if (
+        hasMonsterMade ||
         edge >= 4 ||
-        (hasStrongDraw && street !== 'river' && edge >= -5) ||
-        ((hasMadeStrong || isTopPairOrOverpair) && toCall <= potTotal * 0.6 && equityPct >= 28) ||
+        (hasStrongDraw && street !== 'river' && (edge >= -8 || equityPct >= 34)) ||
+        ((hasMadeStrong || isTopPairOrOverpair) && toCall <= potTotal * 0.65 && equityPct >= 28) ||
         (handDesc.category >= 1 && toCall <= bb * 1.5 && equityPct >= 22)
       ) {
         action = 'CALL';

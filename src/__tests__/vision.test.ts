@@ -237,5 +237,32 @@ describe('Local Vision Reader Helpers', () => {
     expect(advice.sizingLabel).toContain('€');
     expect(advice.sizingLabel).not.toContain('BB');
     expect(advice.evEstimateEur).toBeDefined();
+
+    // Flush on Turn with noisy/phantom huge opponent bet should NEVER fold when capped or facing monster hand
+    const flushAdvice = generateOperationalAdvice({
+      snapshot: {
+        ...snapshot,
+        pot: 0.32,
+        heroCards: [
+          { rank: '7', suit: 'h' },
+          { rank: '8', suit: 'h' },
+        ],
+        boardCards: [
+          { rank: '9', suit: 'h' },
+          { rank: '7', suit: 's' },
+          { rank: '2', suit: 'h' },
+          { rank: '5', suit: 'h' },
+        ],
+        seats: [
+          { seatIndex: 0, name: 'Hero', stack: 0.47, bet: 0.11, inHand: true, isHero: true, isDealer: false, isActiveTurn: true, hasActedThisStreet: true, position: 'MP' },
+          { seatIndex: 4, name: 'Seat 5', stack: 2.0, bet: 8.0, inHand: true, isHero: false, isDealer: false, isActiveTurn: false, hasActedThisStreet: true, position: 'BB' },
+        ],
+        actionBar: undefined,
+      },
+      street: 'turn',
+      actions: [],
+      opponentStats: new Map(),
+    });
+    expect(flushAdvice.action).not.toBe('FOLD');
   });
 });

@@ -446,22 +446,45 @@ export class ScreenTableReader {
       });
     }
 
-    // If PokerStars' bottom action bar explicitly says `Call €X.XX`, ensure `maxCurrentBet >= heroBet + X`
-    // even if an opponent's bet chip on the felt was obscured or missed by ROI!
-    if (actionBarInfo.hasTurn && actionBarInfo.toCall !== null && actionBarInfo.toCall > 0.001) {
+    // If PokerStars' bottom action bar explicitly says `Call €X.XX` OR `Check` (`toCall === 0`),
+    // it is the GROUND TRUTH for `toCall`!
+    // Clear any phantom/hallucinated opponent `seat_bet` (e.g. `Bet €8.00` read off a watermark/card edge) that exceeds `heroBet + toCall`!
+    if (actionBarInfo.hasTurn && actionBarInfo.toCall !== null) {
       const heroBet = seats[0]?.bet ?? 0;
-      const neededTotalBet = Number((heroBet + actionBarInfo.toCall).toFixed(2));
-      const maxSeatBet = Math.max(...seats.map((s) => s.bet), 0);
-      if (maxSeatBet + 0.001 < neededTotalBet) {
-        const targetOpp =
-          seats.find((s) => !s.isHero && s.inHand && (s.lastAction === 'raise' || s.lastAction === 'bet' || s.lastAction === 'allin')) ??
-          seats.find((s) => !s.isHero && s.inHand);
-        if (targetOpp) {
-          targetOpp.bet = neededTotalBet;
-          if (!targetOpp.lastAction) {
-            targetOpp.lastAction = neededTotalBet > options.bigBlind * 1.05 ? 'raise' : 'call';
+      const maxAllowedBet = Number((heroBet + actionBarInfo.toCall).toFixed(2));
+      if (actionBarInfo.toCall === 0) {
+        for (const s of seats) {
+          if (!s.isHero && s.bet > heroBet + 0.001) {
+            s.bet = heroBet;
           }
-          targetOpp.hasActedThisStreet = true;
+        }
+      } else {
+        for (const s of seats) {
+          if (!s.isHero && s.bet > maxAllowedBet + 0.01) {
+            s.bet = maxAllowedBet;
+          }
+        }
+        const maxSeatBet = Math.max(...seats.map((s) => s.bet), 0);
+        if (maxSeatBet + 0.001 < maxAllowedBet) {
+          const targetOpp =
+            seats.find((s) => !s.isHero && s.inHand && (s.lastAction === 'raise' || s.lastAction === 'bet' || s.lastAction === 'allin')) ??
+            seats.find((s) => !s.isHero && s.inHand);
+          if (targetOpp) {
+            targetOpp.bet = maxAllowedBet;
+            if (!targetOpp.lastAction) {
+              targetOpp.lastAction = maxAllowedBet > options.bigBlind * 1.05 ? 'raise' : 'call';
+            }
+            targetOpp.hasActedThisStreet = true;
+          }
+        }
+      }
+    } else if (actionBarInfo.hasTurn && !actionBarInfo.actionBar.canCheck && actionBarInfo.actionBar.callAmount === null) {
+      // Action bar hasTurn=true (red buttons visible) but `callAmount` failed OCR (e.g. `Call €0.04` or `Check` missed):
+      // Do NOT let an absurd phantom `seat_bet` (e.g. €8.00 when Hero stack is €0.47 and pot is €0.32!) stay uncapped!
+      const capBet = Math.max(options.bigBlind * 2, (this.cachedPot ?? 0) * 3, seats[0]?.stack ?? 0);
+      for (const s of seats) {
+        if (!s.isHero && s.bet > capBet) {
+          s.bet = 0;
         }
       }
     }

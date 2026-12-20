@@ -607,6 +607,11 @@ export function detectSuit(
   if (pipMask) {
     const fastSuit = matchSuitFast(pipMask.mask, pipMask.width, pipMask.box, colorFamily);
     if (fastSuit && fastSuit.score >= 0.72) {
+      // Guard against Arial '♠' vs PokerStars '♣' false-positive when club clearly has a wide upper lobe & pinched waist
+      const shapeCheck = classifyPipShape(pipMask.mask, pipMask.width, pipMask.box, colorFamily);
+      if (colorFamily === 'black' && fastSuit.suit === 's' && shapeCheck === 'c' && fastSuit.score < 0.84) {
+        return 'c';
+      }
       return fastSuit.suit;
     }
     return classifyPipShape(pipMask.mask, pipMask.width, pipMask.box, colorFamily);
@@ -1369,14 +1374,23 @@ export async function readNumericRoi(
       if (on) cleanMask[y * nw + x] = 1;
     }
   }
+  // Reject `seat_bet` / `pot` OCR hallucinations on stray noise or watermark digits (`Bet €8.0` / `Bet €3.00`!):
+  // - If `seat_bet` has NO decimal point (`€0.02`, `€0.10`, `€1.50`) and value > bigBlind * 20, or if a single integer > 0.50 appears on micro-stakes without matching stack drop,
+  //   require higher confidence (`>= 76%` fastNum or explicit decimal `\d+[.,]\d{2}`).
   const fastNum = matchNumericBandFast(cleanMask, nw, { x0: 0, y0: 0, x1: nw - 1, y1: nh - 1 });
   const isCleanCurrencyFormat = fastNum ? /^\d+\.\d{2}$/.test(fastNum.raw) : false;
-  if (fastNum && (fastNum.confidence >= 68 || (isCleanCurrencyFormat && fastNum.confidence >= 60))) {
+  const isSingleDigitOrNoDecimal = fastNum ? !fastNum.raw.includes('.') : false;
+  if (
+    fastNum &&
+    (isCleanCurrencyFormat
+      ? fastNum.confidence >= 62
+      : fastNum.confidence >= (isSingleDigitOrNoDecimal && roi.category === 'seat_bet' ? 82 : 72))
+  ) {
     const maxReasonable =
       roi.category === 'seat_bet'
-        ? Math.max(50, bigBlind * 250)
+        ? Math.max(20, bigBlind * 150)
         : roi.category === 'pot'
-          ? Math.max(100, bigBlind * 500)
+          ? Math.max(50, bigBlind * 300)
           : Number.POSITIVE_INFINITY;
     if (fastNum.value <= maxReasonable && (bigBlind <= 0 || fastNum.value / bigBlind <= 5000)) {
       return fastNum.value;
@@ -1553,8 +1567,10 @@ export async function readNumericRoi(
   // Note: Tesseract LSTM `eng.traineddata` assigns `confidence = 0` when `€` is in the text (`"€0.2"` / `"€0.54"`!)
   // even when digits are recognized! Allow clean decimal currency tokens (`€\d+[.,]\d{1,2}`) even if `confidence === 0`,
   // OR require `confidence >= 18` when there's no explicit decimal format!
+  // Require explicit decimal or higher confidence on Tesseract `seat_bet` fallback so noisy `8` / `3` artifacts never poison pot odds!
   const rawTrimmedPre = data.text.trim();
   const isCleanDecimalCurrency = /(?:€|\$|£)?\s*\d+[.,]\d{1,2}/.test(rawTrimmedPre);
+  if (roi.category === 'seat_bet' && !isCleanDecimalCurrency && data.confidence < 65) return null;
   if ((data.confidence ?? 0) < 18 && !isCleanDecimalCurrency) return null;
 
   const rawTrimmed = data.text.trim();
@@ -1562,6 +1578,9 @@ export async function readNumericRoi(
 
   const parsed = parseNumericText(rawTrimmed);
   if (parsed === null) return null;
+  if (roi.category === 'seat_bet' && !isCleanDecimalCurrency && bigBlind > 0 && parsed > bigBlind * 25 && data.confidence < 75) {
+    return null;
+  }
 
   const cleanedNumToken = rawTrimmed.replace(/[^0-9.,]/g, '');
   if (/^0\d{2}$/.test(cleanedNumToken) && !cleanedNumToken.includes('.') && !cleanedNumToken.includes(',')) {
@@ -2715,14 +2734,13 @@ export async function readCardRoiWithDebug(
     return leftCols >= 3 && leftCols <= Math.ceil(rw * 0.42) && leftPixels >= rightPixels * 0.22 && validRightLoop && midHollow && hasTop && hasBot;
   })();
 
-  // Structural `'Q'` vs `'6'` disambiguation on `hero_card` / all cards:
-  // In PokerStars' condensed sans-serif font, `'Q'`'s bottom-right diagonal tail can overlap/narrow and let `'6'` score ~0.73 in `fastMatch`!
-  // Yet `'Q'` vs `'6'` are structurally unmistakable:
-  // - `'6'` is **OPEN on the upper-right** (`y = 28%..48%`, `x = 70%..100%` has almost 0 ink) AND its lower loop connects on the right (`y = 55%..95%`),
-  //   with NO diagonal bottom-right tail protruding below/outside the loop!
-  // - `'Q'` is **CLOSED on the upper-right** (`y = 25%..55%`, `x = 70%..100%` has a continuous right arc wall >= 55% of rows!).
+  // Structural `'Q'` vs `'6'` and `'Q'` vs `'8'` disambiguation on `hero_card` / all cards:
+  // In PokerStars' condensed sans-serif font:
+  // - `'6'` is OPEN on the upper-right; `'Q'` is CLOSED on upper-right AND hollow in center (`midCenterFill <= 0.35`).
+  // - `'8'` has a horizontal crossbar across the middle (`y = 40%..58%, x = 35%..65%` has high ink `midCenterFill >= 0.45`) and narrower waist,
+  //   whereas `'Q'` is completely hollow in the middle (`midCenterFill <= 0.30`)!
   const disambiguateQvs6 = (cand: Rank): Rank => {
-    if (cand !== '6' && cand !== 'Q') return cand;
+    if (cand !== '6' && cand !== 'Q' && cand !== '8') return cand;
     const rw = activeRankBox.x1 - activeRankBox.x0 + 1;
     const rh = activeRankBox.y1 - activeRankBox.y0 + 1;
     if (rw < 8 || rh < 10) return cand;
@@ -2744,6 +2762,23 @@ export async function readCardRoiWithDebug(
       if (hasInk) upperRightRows++;
     }
     const urFill = totalUrRows > 0 ? upperRightRows / totalUrRows : 0;
+
+    let midInk = 0;
+    let midTot = 0;
+    for (let y = activeRankBox.y0 + Math.floor(rh * 0.34); y <= activeRankBox.y0 + Math.floor(rh * 0.58); y++) {
+      for (let x = activeRankBox.x0 + Math.floor(rw * 0.36); x <= activeRankBox.x0 + Math.floor(rw * 0.64); x++) {
+        midTot++;
+        if (mask[y * width + x]) midInk++;
+      }
+    }
+    const midCenterFill = midTot > 0 ? midInk / midTot : 1;
+
+    if (cand === '8') {
+      if (urFill >= 0.68 && midCenterFill <= 0.26) {
+        return 'Q';
+      }
+      return '8';
+    }
     if (cand === '6' && urFill >= 0.68) {
       // Upper-right arc is solidly closed! Check that it's not '8'/'9' (upper-left is also closed, and middle has hollow center!)
       const lx1 = activeRankBox.x0 + Math.floor(rw * 0.32);
@@ -2759,16 +2794,6 @@ export async function readCardRoiWithDebug(
         if (hasInk) upperLeftRows++;
       }
       const ulFill = totalUrRows > 0 ? upperLeftRows / totalUrRows : 0;
-      // Check center hollowness (y = 32%..62%, x = 35%..65%) so '8' isn't confused either
-      let midInk = 0;
-      let midTot = 0;
-      for (let y = activeRankBox.y0 + Math.floor(rh * 0.34); y <= activeRankBox.y0 + Math.floor(rh * 0.58); y++) {
-        for (let x = activeRankBox.x0 + Math.floor(rw * 0.36); x <= activeRankBox.x0 + Math.floor(rw * 0.64); x++) {
-          midTot++;
-          if (mask[y * width + x]) midInk++;
-        }
-      }
-      const midCenterFill = midTot > 0 ? midInk / midTot : 1;
       if (ulFill >= 0.65 && midCenterFill <= 0.35) {
         return 'Q';
       }
