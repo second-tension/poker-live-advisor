@@ -1635,7 +1635,7 @@ export async function readCardRoiWithDebug(
   // (like PokerStars' big center ♦/♠/♥/♣) never leaks into the rank/pip crop!
   // On `hero_1`, keep `1.0` (full `cropped.width`) so `'0'` of `'10'` never loses its rightmost 1-2px!
   const cornerW = Math.max(16, Math.floor(cropped.width * (isHeroLeftSlice ? 1.0 : 0.56)));
-  const cornerH = Math.max(16, Math.floor(cropped.height * (roi.category === 'hero_card' ? 0.58 : 0.56)));
+  const cornerH = Math.max(16, Math.floor(cropped.height * (roi.category === 'hero_card' ? 0.68 : 0.56)));
   const cornerImg = cctx.getImageData(startX, 0, cornerW, cornerH);
   const { mask, width, height, isInverted } = extractForegroundMask(cornerImg);
   // Also check if `hero_1` slice has NO `hasCardFace` or failed to read a clear rank:
@@ -2233,10 +2233,13 @@ export async function readCardRoiWithDebug(
     // When `maxSlantScanX = Math.min(width, 28)` and `rw <= 7 && gap >= 4`:
     // Let's check: could `'1'` of `'10'` EVER have `lowerSlantRows >= 3` at `y >= 0.50 * height` (`y = 85..165`, which is **BELOW `'10'`**)?
     // **NO!!** `'10'` ends at `y <= 0.48 * height` (`y <= 80`)! At `y >= 0.50 * height`, there is ONLY the suit pip (centered at `x ~ 20..50`, `rw ~ 20..40`, NEVER `rw <= 7` at `x0 <= 24` with `gap >= 4` except maybe the 3px stem of `♠`/`♣` at `y = 0.85 * height` — so check `y = Math.floor(height * 0.52) .. Math.floor(height * 0.82)` where the pip body is wide and ONLY a left card border has `rw <= 7`!)!
+    // Clear any thin slanted card border line in `hero_1` / `hero_2` (`x0 <= 24`, `rw <= 7`, `gap >= 4`)!
+    // Important: on a +5° tilted Classic `hero_2` card, `x0` starts near `x = 18..24` at the top and slants left down to `x = 4..10` at the bottom,
+    // AND near the top corner `y = 20..50` or around the suit pip `y = 100..150`, `gap` can be `>= 3` (`gap >= 3` at `rw <= 8`, and if `midGapSlantRows < 4` because the pip is wide, also check `y >= height * 0.45 && y <= height * 0.95` or `slantRows >= 0.25 * height`)!
     let slantRows = 0;
     let midGapSlantRows = 0;
     const slantRuns: Array<{ x0: number; x1: number } | null> = new Array(height).fill(null);
-    const maxSlantScanX = Math.min(width, 28);
+    const maxSlantScanX = Math.min(width, 32);
     for (let y = 0; y < height; y++) {
       let x0 = -1;
       for (let x = 0; x < maxSlantScanX; x++) {
@@ -2250,27 +2253,27 @@ export async function readCardRoiWithDebug(
       while (x1 + 1 < width && mask[y * width + x1 + 1]) x1++;
       const rw = x1 - x0 + 1;
       let gap = 0;
-      while (x1 + 1 + gap < width && !mask[y * width + x1 + 1 + gap] && gap < 10) gap++;
+      while (x1 + 1 + gap < width && !mask[y * width + x1 + 1 + gap] && gap < 12) gap++;
       if (rw <= 3 && gap >= 4 && x0 <= 4) {
         const p = (y * width + x0) * 4;
         const sat = Math.max(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]) - Math.min(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]);
         if (sat <= 35) {
           slantRuns[y] = { x0, x1 };
           slantRows++;
-          if (y >= Math.floor(height * 0.50) && y <= Math.floor(height * 0.85)) midGapSlantRows++;
+          if (y >= Math.floor(height * 0.45) && y <= Math.floor(height * 0.92)) midGapSlantRows++;
           for (let x = x0; x <= x1; x++) mask[y * width + x] = 0;
         }
-      } else if (x0 <= 24 && rw <= 7 && gap >= 4) {
+      } else if (x0 <= 26 && rw <= 8 && gap >= 3) {
         const p = (y * width + x0) * 4;
         const sat = Math.max(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]) - Math.min(cornerImg.data[p], cornerImg.data[p + 1], cornerImg.data[p + 2]);
         if (sat <= 35) {
           slantRuns[y] = { x0, x1 };
           slantRows++;
-          if (y >= Math.floor(height * 0.50) && y <= Math.floor(height * 0.85)) midGapSlantRows++;
+          if (y >= Math.floor(height * 0.45) && y <= Math.floor(height * 0.92)) midGapSlantRows++;
         }
       }
     }
-    if (slantRows >= Math.max(10, Math.floor(height * 0.22)) && midGapSlantRows >= 4) {
+    if (slantRows >= Math.max(10, Math.floor(height * 0.22)) && (midGapSlantRows >= 3 || slantRows >= Math.floor(height * 0.35))) {
       for (let y = 0; y < height; y++) {
         const sr = slantRuns[y];
         if (!sr) continue;
@@ -2380,10 +2383,10 @@ export async function readCardRoiWithDebug(
         // yet has very few pixels (`s.pixels < segs[1].pixels * 0.45` and `s.pixels <= boxH * 3.5`), unlike `'1'` of `'10'` (`gapToNext <= 5` and `s.pixels >= segs[1].pixels * 0.30`)!
         const isHeroLeftBorder =
           (isHeroLeftSlice || roi.id === 'hero_2') &&
-          segW <= 6 &&
-          gapToNext >= 4 &&
+          segW <= 8 &&
+          gapToNext >= 3 &&
           s.pixels < segs[1].pixels * 0.45 &&
-          s.pixels <= boxH * 3.5;
+          s.pixels <= boxH * 4.5;
         if (isTinySliver || isFarBorderLine || isHeroLeftBorder) continue;
       }
       if (keptSegs.length > 0) {
@@ -2467,10 +2470,13 @@ export async function readCardRoiWithDebug(
   };
 
   // Pre-split merged rank+pip vertically BEFORE template matching / Tesseract so a fused `10♣` or `7♠` never matches `K` or `4`!
+  // IMPORTANT: On condensed PokerStars fonts (`scaleX ~ 0.68..0.75`), a standalone narrow rank like `'2'`, `'J'`, `'7'`, `'4'` can already have `rh > rw * 1.45`!
+  // NEVER slice a standalone rank vertically when `minRowHits > 0` (e.g. `'2'`'s diagonal waist has `minRowHits ~ 5..8` vs `rw = 40`, which passed `<= rw * 0.25` and cut `'2'` in half into `'J'`!).
+  // Only pre-split vertically when there is a TRUE near-empty saddle (`minRowHits <= 2`) AND `rh >= Math.max(48, Math.floor(height * 0.48))` (or `rh > rw * 1.75` and `rh >= 36`)!
   const resolvedRankBox = (() => {
     const rw = finalRankBox.x1 - finalRankBox.x0 + 1;
     const rh = finalRankBox.y1 - finalRankBox.y0 + 1;
-    if (!pipBox && rh > rw * 1.45 && rh >= 24) {
+    if (!pipBox && rh > rw * 1.65 && rh >= Math.max(44, Math.floor(height * 0.45))) {
       let minRowHits = Number.MAX_SAFE_INTEGER;
       let splitY = finalRankBox.y0 + Math.floor(rh * 0.50);
       for (let y = finalRankBox.y0 + Math.floor(rh * 0.36); y <= finalRankBox.y0 + Math.floor(rh * 0.64); y++) {
@@ -2483,7 +2489,7 @@ export async function readCardRoiWithDebug(
           splitY = y;
         }
       }
-      if (minRowHits <= Math.max(2, Math.floor(rw * 0.25))) {
+      if (minRowHits <= 2) {
         const upper = findTightForegroundBox(mask, width, height, {
           x0: finalRankBox.x0,
           y0: finalRankBox.y0,
@@ -2667,6 +2673,70 @@ export async function readCardRoiWithDebug(
     return leftCols >= 3 && leftCols <= Math.ceil(rw * 0.42) && leftPixels >= rightPixels * 0.22 && validRightLoop && midHollow && hasTop && hasBot;
   })();
 
+  // Structural `'Q'` vs `'6'` disambiguation on `hero_card` / all cards:
+  // In PokerStars' condensed sans-serif font, `'Q'`'s bottom-right diagonal tail can overlap/narrow and let `'6'` score ~0.73 in `fastMatch`!
+  // Yet `'Q'` vs `'6'` are structurally unmistakable:
+  // - `'6'` is **OPEN on the upper-right** (`y = 28%..48%`, `x = 70%..100%` has almost 0 ink) AND its lower loop connects on the right (`y = 55%..95%`),
+  //   with NO diagonal bottom-right tail protruding below/outside the loop!
+  // - `'Q'` is **CLOSED on the upper-right** (`y = 25%..55%`, `x = 70%..100%` has a continuous right arc wall >= 55% of rows!).
+  const disambiguateQvs6 = (cand: Rank): Rank => {
+    if (cand !== '6' && cand !== 'Q') return cand;
+    const rw = activeRankBox.x1 - activeRankBox.x0 + 1;
+    const rh = activeRankBox.y1 - activeRankBox.y0 + 1;
+    if (rw < 8 || rh < 10) return cand;
+    // Measure right-edge continuity in the upper-right quadrant (y = 22%..50%, x = 68%..100%)
+    const rx0 = activeRankBox.x0 + Math.floor(rw * 0.68);
+    const ry0 = activeRankBox.y0 + Math.floor(rh * 0.22);
+    const ry1 = activeRankBox.y0 + Math.floor(rh * 0.50);
+    let upperRightRows = 0;
+    let totalUrRows = 0;
+    for (let y = ry0; y <= ry1; y++) {
+      totalUrRows++;
+      let hasInk = false;
+      for (let x = rx0; x <= activeRankBox.x1; x++) {
+        if (mask[y * width + x]) {
+          hasInk = true;
+          break;
+        }
+      }
+      if (hasInk) upperRightRows++;
+    }
+    const urFill = totalUrRows > 0 ? upperRightRows / totalUrRows : 0;
+    if (cand === '6' && urFill >= 0.68) {
+      // Upper-right arc is solidly closed! Check that it's not '8'/'9' (upper-left is also closed, and middle has hollow center!)
+      const lx1 = activeRankBox.x0 + Math.floor(rw * 0.32);
+      let upperLeftRows = 0;
+      for (let y = ry0; y <= ry1; y++) {
+        let hasInk = false;
+        for (let x = activeRankBox.x0; x <= lx1; x++) {
+          if (mask[y * width + x]) {
+            hasInk = true;
+            break;
+          }
+        }
+        if (hasInk) upperLeftRows++;
+      }
+      const ulFill = totalUrRows > 0 ? upperLeftRows / totalUrRows : 0;
+      // Check center hollowness (y = 32%..62%, x = 35%..65%) so '8' isn't confused either
+      let midInk = 0;
+      let midTot = 0;
+      for (let y = activeRankBox.y0 + Math.floor(rh * 0.34); y <= activeRankBox.y0 + Math.floor(rh * 0.58); y++) {
+        for (let x = activeRankBox.x0 + Math.floor(rw * 0.36); x <= activeRankBox.x0 + Math.floor(rw * 0.64); x++) {
+          midTot++;
+          if (mask[y * width + x]) midInk++;
+        }
+      }
+      const midCenterFill = midTot > 0 ? midInk / midTot : 1;
+      if (ulFill >= 0.65 && midCenterFill <= 0.35) {
+        return 'Q';
+      }
+    }
+    if (cand === 'Q' && urFill <= 0.30) {
+      return '6';
+    }
+    return cand;
+  };
+
   const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit);
   const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.48 && rankAspectRatio <= 0.78 && !isWideTwoDigit);
   const fastJValid = fastMatch?.rank !== 'J' || rankAspectRatio <= 0.72;
@@ -2674,8 +2744,8 @@ export async function readCardRoiWithDebug(
   const fastKValid = fastMatch?.rank !== 'K' || !isWideTwoDigit;
   const fastThreshold = roi.category === 'hero_card' ? 0.72 : 0.76;
   if (fastMatch && fastMatch.score >= fastThreshold && fastTenValid && fastEightValid && fastJValid && fastFourValid && fastKValid) {
-    rank = fastMatch.rank;
-    rawRankText = fastMatch.angle ? `TPL(${fastMatch.angle}°):${fastMatch.rank}` : `TPL:${fastMatch.rank}`;
+    rank = disambiguateQvs6(fastMatch.rank);
+    rawRankText = fastMatch.angle ? `TPL(${fastMatch.angle}°):${rank}` : `TPL:${rank}`;
     confidence = Math.round(fastMatch.score * 100);
   } else {
     const data = await recognizeRankSafe(paddedRankCanvas);
@@ -2846,42 +2916,79 @@ export async function readCardRoiWithDebug(
   }
   // Final safety: on hero_card if fastMatch agrees with low-confidence Tesseract OR fastMatch >= 0.55 after retry, accept it!
   if (!rank && roi.category === 'hero_card' && fastMatch && fastMatch.score >= 0.55 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit))) {
-    rank = fastMatch.rank;
-    rawRankText = `TPL!:${fastMatch.rank}`;
+    rank = disambiguateQvs6(fastMatch.rank);
+    rawRankText = `TPL!:${rank}`;
     confidence = Math.round(fastMatch.score * 100);
+  } else if (rank) {
+    rank = disambiguateQvs6(rank);
   }
-  // Suit detection: focus on the corner/pip area (avoid background felt or overlapping adjacent card!)
+  // On `hero_card`, when `cornerH` was `0.68`, make sure `suitColorCanvas` & `pipBox` can also reach down to `0.78 * cropped.height`
+  // if `pipBox` was cut off near the bottom of `cornerImg` (e.g. tall condensed rank + gap + pip extending past `0.68 * cropped.height`),
+  // so the bottom tip of ♥ or ♦ is NEVER truncated!
+  // Let's also check `cornerH` above (`0.76` on `hero_card`, while keeping rank band search strictly within `y0 <= 0.45 * height`)!
+  const pipMaskSearchH = roi.category === 'hero_card' ? Math.max(16, Math.floor(cropped.height * 0.76)) : cornerH;
+  let fullPipMask = mask;
+  let fullPipW = width;
+  let fullPipH = height;
+  if (roi.category === 'hero_card' && pipMaskSearchH > cornerH) {
+    const extImg = cctx.getImageData(startX, 0, cornerW, pipMaskSearchH);
+    const ext = extractForegroundMask(extImg);
+    if (!ext.isInverted) {
+      // Copy cleaned top `cornerH` rows from `mask` (which already had borders/felt/shadows stripped!) into `ext.mask`
+      // so Card 2's dark border (`x <= 26`) never reappears in `fullPipMask` and merges with the corner suit pip!
+      ext.mask.set(mask.subarray(0, width * height), 0);
+      // Also in `ext.mask` (rows >= `height`), erase any neutral border pixels (`sat <= 35`) at `x <= 12` if there is a >= 4px white gap after them!
+      for (let y = height; y < ext.height; y++) {
+        let x0 = -1;
+        for (let x = 0; x < Math.min(ext.width, 12); x++) {
+          if (ext.mask[y * ext.width + x]) { x0 = x; break; }
+        }
+        if (x0 >= 0) {
+          let x1 = x0;
+          while (x1 + 1 < ext.width && ext.mask[y * ext.width + x1 + 1]) x1++;
+          let gap = 0;
+          while (x1 + 1 + gap < ext.width && !ext.mask[y * ext.width + x1 + 1 + gap] && gap < 10) gap++;
+          if (x1 - x0 + 1 <= 8 && gap >= 4) {
+            const p = (y * ext.width + x0) * 4;
+            const sat = Math.max(extImg.data[p], extImg.data[p + 1], extImg.data[p + 2]) - Math.min(extImg.data[p], extImg.data[p + 1], extImg.data[p + 2]);
+            if (sat <= 35) {
+              for (let x = x0; x <= x1; x++) ext.mask[y * ext.width + x] = 0;
+            }
+          }
+        }
+      }
+      fullPipMask = ext.mask;
+      fullPipW = ext.width;
+      fullPipH = ext.height;
+    }
+  }
   const suitCanvas = document.createElement('canvas');
   suitCanvas.width = cornerW;
-  suitCanvas.height = cornerH;
+  suitCanvas.height = pipMaskSearchH;
   const sctx = suitCanvas.getContext('2d', { willReadFrequently: true });
   if (sctx) {
-    sctx.drawImage(cropped, startX, 0, cornerW, cornerH, 0, 0, cornerW, cornerH);
+    sctx.drawImage(cropped, startX, 0, cornerW, pipMaskSearchH, 0, 0, cornerW, pipMaskSearchH);
   }
 
   // If pipBox wasn't cleanly found via vertical bands (e.g. rank+suit merged into 1 tall band because a stray pixel bridged the row gap,
-  // or `rankBand` included both rank and suit), split `rankBand` vertically at its thinnest horizontal row-saddle (`42%..68%` of `rankBand` height)
-  // before falling back to scanning below `finalRankBox.y1`!
+  // or `rankBand` included both rank and suit), look strictly BELOW `activeRankBox.y1 + 2` in `fullPipMask` (which reaches 76% height so the bottom tip of ♥/♦/♠/♣ is never cut off!).
+  // NEVER fall back to slicing `finalRankBox` itself when `finalRankBox` is just the rank (`rh < height * 0.45`), because that turns the bottom half of `'Q'`, `'9'`, `'K'`, `'7'`, `'10'` into a fake suit pip!
   const resolvedPipBox = (() => {
+    const pipBandMaxX =
+      roi.id === 'hero_1'
+        ? Math.min(fullPipW - 1, activeRankBox.x0 + Math.max(42, Math.round((activeRankBox.x1 - activeRankBox.x0 + 1) * 0.88)), fullPipW - 8)
+        : Math.min(fullPipW - 1, activeRankBox.x1 + 6);
+    const pipBandMinX = pipBox ? Math.max(pipBox.x0, activeRankBox.x0 - 3) : Math.max(0, activeRankBox.x0 - 3);
     if (pipBox) {
-      // On `hero_card`, restrict `pipBox` horizontally around `activeRankBox` AND never bleed past Card 1's corner pip into Card 2's center/shadow or Card 2's large center pip!
-      // Specifically:
-      // 1) For `hero_1`: Card 1's corner pip sits directly below `activeRankBox` (`x0 ~ activeRankBox.x0 - 2 .. activeRankBox.x0 + 48`, NEVER extending into the rightmost 8px where Card 2's soft shadow/border sits, and NEVER extending > 46px wide for a corner pip!).
-      // 2) Wait: in `PS_7d4d_soft_25px`, `pipBox` had `x0=18, x1=87, y0=110, y1=159` (`pw=64, ph=49`) because Card 2's center ♦ (`x=75..87`) OR shadow leaked into `x=65..87`!
-      //    Restrict `cornerPip` on `hero_1` to `x0: Math.max(0, activeRankBox.x0 - 3), x1: Math.min(width - 1, activeRankBox.x0 + Math.min(54, Math.max(38, Math.round((activeRankBox.x1 - activeRankBox.x0 + 1) * 0.90))))`!
-      //    AND on `pipBox` horizontal projections, take ONLY the leftmost horizontal ink segment (`seg[0]`) inside `cornerPip` if there is a >= 4px gap to a second pip on the right!
       if (roi.category === 'hero_card') {
-        const maxPipRight =
-          roi.id === 'hero_1'
-            ? Math.min(width - 1, activeRankBox.x0 + Math.max(42, Math.round((activeRankBox.x1 - activeRankBox.x0 + 1) * 0.88)), width - 8)
-            : Math.min(width - 1, activeRankBox.x1 + 6);
+        // Extend `pipBox.y1` down into `fullPipMask` up to `activeRankBox.y1 + rankH * 1.15` in case `cornerH` truncated the pip!
+        const extPipEndY = Math.min(fullPipH - 1, Math.max(pipBox.y1, activeRankBox.y1 + Math.max(36, Math.round(rankH * 1.15))));
         const cornerRegion = {
-          x0: Math.max(0, activeRankBox.x0 - 4),
+          x0: pipBandMinX,
           y0: pipBox.y0,
-          x1: maxPipRight,
-          y1: pipBox.y1,
+          x1: Math.min(pipBandMaxX, pipBox.x1 + 4),
+          y1: extPipEndY,
         };
-        // Split horizontally inside cornerRegion if there is a >= 4px empty column gap (e.g. corner pip on left vs center pip on right!)
         let segX0 = cornerRegion.x0;
         let segX1 = cornerRegion.x1;
         let foundFirstSeg = false;
@@ -2889,7 +2996,7 @@ export async function readCardRoiWithDebug(
         for (let x = cornerRegion.x0; x <= cornerRegion.x1; x++) {
           let colOn = 0;
           for (let y = cornerRegion.y0; y <= cornerRegion.y1; y++) {
-            if (mask[y * width + x]) colOn++;
+            if (fullPipMask[y * fullPipW + x]) colOn++;
           }
           if (colOn > 0) {
             if (!foundFirstSeg) {
@@ -2905,26 +3012,45 @@ export async function readCardRoiWithDebug(
             }
           }
         }
-        const cornerPip = findTightForegroundBox(mask, width, height, {
+        // Stop vertically at the first >= 4px horizontal row gap after the corner pip so we never merge a second pip below
+        let finalPipY1 = cornerRegion.y1;
+        let sawPipRows = false;
+        let rowGap = 0;
+        for (let y = cornerRegion.y0; y <= cornerRegion.y1; y++) {
+          let rowOn = 0;
+          for (let x = segX0; x <= segX1; x++) {
+            if (fullPipMask[y * fullPipW + x]) rowOn++;
+          }
+          if (rowOn > 0) {
+            sawPipRows = true;
+            rowGap = 0;
+            finalPipY1 = y;
+          } else if (sawPipRows) {
+            rowGap++;
+            if (rowGap >= 4) break;
+          }
+        }
+        const cornerPip = findTightForegroundBox(fullPipMask, fullPipW, fullPipH, {
           x0: segX0,
           y0: cornerRegion.y0,
           x1: segX1,
-          y1: cornerRegion.y1,
+          y1: finalPipY1,
         });
         if (cornerPip && cornerPip.y1 - cornerPip.y0 + 1 >= 6) return cornerPip;
       }
       return pipBox;
     }
-    const belowRank = findTightForegroundBox(mask, width, height, {
-      x0: Math.max(0, activeRankBox.x0 - 3),
-      y0: Math.min(height - 1, activeRankBox.y1 + 2),
-      x1: Math.min(width - 1, activeRankBox.x1 + 6),
-      y1: height - 1,
+    const belowRank = findTightForegroundBox(fullPipMask, fullPipW, fullPipH, {
+      x0: pipBandMinX,
+      y0: Math.min(fullPipH - 1, activeRankBox.y1 + 2),
+      x1: pipBandMaxX,
+      y1: Math.min(fullPipH - 1, activeRankBox.y1 + Math.max(44, Math.round(rankH * 1.25))),
     });
-    if (belowRank && belowRank.y1 - belowRank.y0 + 1 >= 6) return belowRank;
-    // Rank+pip merged into `finalRankBox`? Find the thinnest row in the middle of `finalRankBox` and take the bottom half as pip!
+    if (belowRank && belowRank.y1 - belowRank.y0 + 1 >= 8) return belowRank;
+    // Rank+pip merged into `finalRankBox` ONLY if `finalRankBox` actually spans > 45% of corner height AND is taller than 1.65 * width!
     const rh = finalRankBox.y1 - finalRankBox.y0 + 1;
-    if (rh >= 20) {
+    const rw = finalRankBox.x1 - finalRankBox.x0 + 1;
+    if (rh >= Math.max(44, Math.floor(height * 0.45)) && rh > rw * 1.65) {
       let minRowHits = Number.MAX_SAFE_INTEGER;
       let splitY = finalRankBox.y0 + Math.floor(rh * 0.52);
       for (let y = finalRankBox.y0 + Math.floor(rh * 0.38); y <= finalRankBox.y0 + Math.floor(rh * 0.66); y++) {
@@ -2937,23 +3063,20 @@ export async function readCardRoiWithDebug(
           splitY = y;
         }
       }
-      return findTightForegroundBox(mask, width, height, {
-        x0: Math.max(0, finalRankBox.x0 - 2),
-        y0: Math.min(height - 1, splitY + 1),
-        x1: Math.min(width - 1, finalRankBox.x1 + 4),
-        y1: finalRankBox.y1,
-      }) ?? undefined;
+      if (minRowHits <= 2) {
+        return findTightForegroundBox(mask, width, height, {
+          x0: Math.max(0, finalRankBox.x0 - 2),
+          y0: Math.min(height - 1, splitY + 1),
+          x1: Math.min(width - 1, finalRankBox.x1 + 4),
+          y1: finalRankBox.y1,
+        }) ?? undefined;
+      }
     }
     return undefined;
   })();
 
-  // When `bands.length === 1` on a wide corner crop (e.g. `3♠` on tilted Hero Card 2 where `3` and `♠` sit slightly side-by-side or only 1 band was merged),
-  // NEVER slice vertically if `bandHeight` is small, and when `resolvedPipBox` is resolved, make sure we don't include a neighbor card's shadow!
-  // Also for Hero cards tilted slightly clockwise/counterclockwise:
-  // On `9♣` (Hero Card 1, rotated ~-8 deg left), the top corner has `9` at y=5..35% and `♣` at y=38..68%.
-  // If `cornerW` was 0.72 on a narrow `hero_1` slice, `suitCanvas` is clean; let's also ensure `pipCrop` filters out faint grey pixels (`r>150 && g>150 && b>150`) before running `extractForegroundMask`!
   let pipMaskArg: { mask: Uint8Array; width: number; box: { x0: number; y0: number; x1: number; y1: number } } | undefined =
-    resolvedPipBox ? { mask, width, box: resolvedPipBox } : undefined;
+    resolvedPipBox ? { mask: fullPipMask, width: fullPipW, box: resolvedPipBox } : undefined;
 
   let suitColorCanvas = suitCanvas;
   if (resolvedPipBox && resolvedPipBox.x1 > resolvedPipBox.x0 + 3 && resolvedPipBox.y1 > resolvedPipBox.y0 + 3) {

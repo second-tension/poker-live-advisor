@@ -235,7 +235,7 @@ function findHeroCardSeam(canvas: HTMLCanvasElement, merged: PixelRect): number 
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
       const sat = Math.max(r, g, b) - Math.min(r, g, b);
 
-      // Look 3px to the right for bright white Card 2 paper
+      // Look 3px and 8px to the right for bright white Card 2 paper (in case a drop shadow is 3-4px wide!)
       const rx = Math.min(dw - 1, x + 3);
       const rIdx = (y * dw + rx) * 4;
       const rr = data[rIdx];
@@ -244,7 +244,12 @@ function findHeroCardSeam(canvas: HTMLCanvasElement, merged: PixelRect): number 
       const rLum = 0.299 * rr + 0.587 * rg + 0.114 * rb;
       const rSat = Math.max(rr, rg, rb) - Math.min(rr, rg, rb);
 
-      // Look 3px to the left for Card 1 paper (not dark felt)
+      const rxFar = Math.min(dw - 1, x + 7);
+      const rfIdx = (y * dw + rxFar) * 4;
+      const rfLum = 0.299 * data[rfIdx] + 0.587 * data[rfIdx + 1] + 0.114 * data[rfIdx + 2];
+      const rfSat = Math.max(data[rfIdx], data[rfIdx + 1], data[rfIdx + 2]) - Math.min(data[rfIdx], data[rfIdx + 1], data[rfIdx + 2]);
+
+      // Look 3px and 7px to the left for Card 1 paper (not dark felt, and not inside a giant pip)
       const lx = Math.max(0, x - 3);
       const lIdx = (y * dw + lx) * 4;
       const lr = data[lIdx];
@@ -258,9 +263,20 @@ function findHeroCardSeam(canvas: HTMLCanvasElement, merged: PixelRect): number 
         continue;
       }
 
-      // Neutral border/shadow pixel: darker than right paper by >= 14 lum (catches BOTH dark 2px lines AND soft #cccccc/#dcdcdc PokerStars drop shadows!)
-      const stepRight = rLum - lum;
-      const isNeutralBorderOrShadow = sat < 30 && lum < 236 && (lum < 185 || (stepRight >= 12 && rLum >= 225 && rSat < 25));
+      let lowerCenterPipPenalty = 0;
+      if (isLower && lum < 120 && (lLum < 165 || rfLum < 165)) {
+        lowerCenterPipPenalty = 4;
+      }
+
+      const rightPaperLum = Math.max(rLum, rfLum);
+      const rightPaperSat = rLum >= rfLum ? rSat : rfSat;
+      const stepRight = rightPaperLum - lum;
+      const isNeutralBorderOrShadow =
+        sat < 30 &&
+        lum < 236 &&
+        lLum >= 155 &&
+        rfLum >= 195 &&
+        (lum < 185 || (stepRight >= 12 && rightPaperLum >= 225 && rightPaperSat < 25));
       if (isNeutralBorderOrShadow) {
         if (isLower) {
           lowerShadowHits++;
@@ -270,9 +286,10 @@ function findHeroCardSeam(canvas: HTMLCanvasElement, merged: PixelRect): number 
           if (stepRight > 0) upperStepSum += Math.min(80, stepRight);
         }
       }
-      if (isLower && rLum >= 225 && rSat < 25 && lLum >= 165) {
+      if (isLower && rightPaperLum >= 225 && rightPaperSat < 25 && lLum >= 165) {
         lowerWhiteRight++;
       }
+      lowerColoredPenalty += lowerCenterPipPenalty;
     }
 
     // Must have genuine continuity in the lower half (where Card 1's corner glyphs NEVER exist!)
@@ -896,28 +913,33 @@ export function autoAdaptRoisToFrame(
       // Estimate exposed Card 1 width from `uh` (~28% of card height on PokerStars) as well as unclipped `uwPx - 0.70*uh`.
       // When FeedBett's nameplate clips Card 2's right edge, `uwPx - 0.70*uh` underestimates Card 1 (`geomFrac` ~0.18),
       // while `(uh * 0.28) / uwPx` stays accurate (~0.27..0.34).
-      const unclippedFrac = (uwPx - uh * 0.70) / Math.max(0.001, uwPx);
+      const unclippedFrac = (uwPx - uh * 0.62) / Math.max(0.001, uwPx);
       const heightBasedFrac = (uh * 0.28) / Math.max(0.001, uwPx);
-      const geomFrac = Math.max(0.18, Math.min(0.46, Math.max(unclippedFrac, heightBasedFrac * 0.85)));
+      const geomFrac = Math.max(0.18, Math.min(0.46, Math.min(Math.max(unclippedFrac, heightBasedFrac), 0.36)));
       const seamFrac = findHeroCardSeam(canvas, mergedBox);
       const rightCardFrac = rightCard ? (rightCard.x0 - ux0) / Math.max(0.001, uw) : null;
+      // Look for `rightCard` starting cleanly at Card 2's left white edge (`rightCard.x0 >= ux0 + uw * 0.14`).
+      // On dark-border Classic cards, Card 2 is ALREADY its own white connected component (`rightCardFrac <= 0.48`), so NEVER reject `rightCardFrac`!
+      // Only fall back to `seamFrac`/`geomFrac` when `rightCardFrac > 0.48` (which only happens if Card 2 was split past its giant center pip)!
       const rawSplitFrac =
-        rightCardFrac !== null && rightCardFrac >= 0.14 && rightCardFrac <= 0.54
+        rightCardFrac !== null && rightCardFrac >= 0.14 && rightCardFrac <= 0.48
           ? rightCardFrac
-          : seamFrac !== null && Math.abs(seamFrac - geomFrac) <= 0.18
+          : seamFrac !== null
             ? seamFrac
             : geomFrac;
-      const rawC2Start = ux0 + uw * Math.max(0.14, Math.min(0.54, rawSplitFrac + (rightCardFrac !== null ? 0.002 : 0.003)));
+      const rawC2Start = ux0 + uw * Math.max(0.14, Math.min(0.54, rawSplitFrac + (rawSplitFrac === rightCardFrac ? 0.002 : 0.003)));
       const c2Start = Math.max(ux0 + uw * 0.14, Math.min(ux1 - card2MinW, rawC2Start));
       const c2Y0 = rightCard ? rightCard.y0 : uy0;
       const c2H = rightCard ? rightCard.h : uh;
 
-      // Keep `hero_1` anchored at `ux0 - 0.004` and `uy0 - 0.008` so 'A' / '10' in wide overlaps never touch x=0 or y=0!
-      // Clamp `hero_1` width so it ends cleanly AT `c2Start` (never spilling past the seam into Card 2's rank!).
+      // On `hero_1`, NEVER spill past `c2Start` into Card 2 when `rightCard` was already separated by a dark border (`rawSplitFrac === rightCardFrac`),
+      // AND subtract 2px (`-0.0015`) when `rawSplitFrac === rightCardFrac` so Card 2's dark border (`~2px` left of `rightCard.x0`) isn't inside `hero_1`!
+      const h1X = Math.max(0, ux0 - 0.004);
+      const h1RightPad = rawSplitFrac === rightCardFrac ? -0.0015 : 0.0015;
       setRoi('hero_1', {
-        x: Math.max(0, ux0 - 0.004),
+        x: h1X,
         y: Math.max(0, uy0 - 0.008),
-        w: Math.max(0.016, c2Start - Math.max(0, ux0 - 0.004)),
+        w: Math.max(0.016, c2Start - h1X + h1RightPad),
         h: uh + 0.012,
       });
       // When FeedBett's nameplate clips Card 2's right edge (`ux1 - c2Start < 0.65 * uh / pxAspect`),

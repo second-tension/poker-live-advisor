@@ -71,6 +71,7 @@ function renderGlyphTemplate(
   fontFamily: string,
   weight: 'bold' | 'normal' = 'bold',
   angleDeg = 0,
+  scaleX = 1.0,
 ): {
   bitmap: Uint8Array;
   aspectRatio: number;
@@ -87,10 +88,11 @@ function renderGlyphTemplate(
   ctx.fillRect(0, 0, 64, 64);
   ctx.fillStyle = '#000000';
   ctx.font = `${weight} 44px ${fontFamily}`;
-  if (angleDeg !== 0) {
+  if (angleDeg !== 0 || scaleX !== 1.0) {
     ctx.save();
     ctx.translate(32, 32);
-    ctx.rotate((angleDeg * Math.PI) / 180);
+    if (angleDeg !== 0) ctx.rotate((angleDeg * Math.PI) / 180);
+    if (scaleX !== 1.0) ctx.scale(scaleX, 1.0);
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'center';
     ctx.fillText(text, 0, 0);
@@ -138,7 +140,9 @@ function getTemplates(): RankTemplate[] {
         templates.push({ rank, ...res });
       }
     }
-    // Add rotated templates (-7 deg for Hero Card 1, +7 deg for Hero Card 2) + normal weight
+    // Add PokerStars condensed sans-serif templates (scaleX 0.72) + rotated templates (-7/+7 deg) + normal weight
+    const condensed = renderGlyphTemplate(label, 'Arial, sans-serif', 'bold', 0, 0.72);
+    if (condensed) templates.push({ rank, ...condensed });
     for (const angle of [-7, 7]) {
       const rotBold = renderGlyphTemplate(label, 'Arial, sans-serif', 'bold', angle);
       if (rotBold) templates.push({ rank, ...rotBold });
