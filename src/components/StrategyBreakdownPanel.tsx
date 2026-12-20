@@ -31,24 +31,30 @@ export const StrategyBreakdownPanel: React.FC<StrategyBreakdownPanelProps> = ({
   const lowerStrength = advice.handStrength.toLowerCase();
 
   if (lowerSizing.includes('semi-bluff') || lowerHeadline.includes('semi-bluff')) {
-    tags.push({ label: 'Semi-Bluff', tone: 'amber' });
+    tags.push({ label: 'Semi-Bluff Aggressivo', tone: 'amber' });
+  } else if (lowerSizing.includes('probe bluff')) {
+    tags.push({ label: 'Probe Bluff su Check Avversario', tone: 'amber' });
   } else if (lowerSizing.includes('c-bet') || lowerSizing.includes('stab')) {
-    tags.push({ label: lowerSizing.includes('stab') ? 'Stab / Bluff in Posizione' : 'Continuation Bet (Bluff/Pressione)', tone: 'amber' });
+    tags.push({ label: lowerSizing.includes('stab') ? 'Stab / Bluff in Posizione' : 'Continuation Bet (Pressione)', tone: 'amber' });
   } else if (advice.action === 'BET' || advice.action === 'RAISE' || advice.action === 'ALL-IN') {
     if (lowerSizing.includes('thin value')) {
       tags.push({ label: 'Thin Value Bet', tone: 'emerald' });
+    } else if (lowerSizing.includes('squeeze')) {
+      tags.push({ label: 'Squeeze Preflop (Dead Money)', tone: 'amber' });
+    } else if (lowerSizing.includes('3-bet light')) {
+      tags.push({ label: '3-Bet Light con Blocker', tone: 'amber' });
     } else if (lowerSizing.includes('3-bet') || lowerSizing.includes('4-bet')) {
       tags.push({ label: lowerSizing.includes('4-bet') ? '4-Bet Valore' : '3-Bet Aggressiva', tone: 'emerald' });
     } else if (lowerSizing.includes('iso-raise')) {
       tags.push({ label: 'Iso-Raise vs Limper', tone: 'emerald' });
-    } else if (lowerSizing.includes('speculativa')) {
-      tags.push({ label: 'Apertura Speculativa / Steal', tone: 'amber' });
+    } else if (lowerSizing.includes('steal') || lowerSizing.includes('speculativa')) {
+      tags.push({ label: 'Steal / Apertura Speculativa', tone: 'amber' });
     } else {
       tags.push({ label: 'Value Bet / Protezione', tone: 'emerald' });
     }
   } else if (advice.action === 'CALL') {
-    if (lowerSizing.includes('implied')) {
-      tags.push({ label: 'Call per Implied Odds', tone: 'sky' });
+    if (lowerSizing.includes('float') || lowerSizing.includes('implied')) {
+      tags.push({ label: 'Float / Implied Odds', tone: 'sky' });
     } else {
       tags.push({ label: 'Call / Difesa Range', tone: 'sky' });
     }
