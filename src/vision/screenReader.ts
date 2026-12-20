@@ -161,6 +161,14 @@ export class ScreenTableReader {
 
     // Priority 1: Clear vanished cards immediately (<0.5ms), and ONLY OCR cards whose pixels changed or were not yet read!
     for (const r of clearedCardRois) {
+      this.cachedCardDebugs.set(r.id, {
+        roiId: r.id,
+        label: r.label,
+        hasCard: false,
+        rawRankText: '',
+        confidence: 0,
+        detectedCard: null,
+      });
       if (r.category === 'hero_card' && r.cardIndex !== undefined) {
         this.cachedHeroCards[r.cardIndex] = null;
       } else if (r.category === 'board_card' && r.cardIndex !== undefined) {
@@ -348,6 +356,19 @@ export class ScreenTableReader {
           this.cachedBets[r.seatIndex] = r.val ?? 0;
         }
       }
+    }
+
+    // In Texas Hold'em Hero ALWAYS has either 2 hole cards or 0 hole cards (folded/mucking).
+    // If only 1 Hero slot returned a weak card while the other slot is empty (`null`), treat Hero as folded/no-hand (0 cards)
+    // unless `hero_1` or `hero_2` merely awaits OCR on a real 2-card cluster!
+    const h0Dbg = this.cachedCardDebugs.get('hero_1');
+    const h1Dbg = this.cachedCardDebugs.get('hero_2');
+    if (
+      (this.cachedHeroCards[0] === null && this.cachedHeroCards[1] !== null && (!h0Dbg || !h0Dbg.hasCard)) ||
+      (this.cachedHeroCards[1] === null && this.cachedHeroCards[0] !== null && (!h1Dbg || !h1Dbg.hasCard))
+    ) {
+      this.cachedHeroCards[0] = null;
+      this.cachedHeroCards[1] = null;
     }
 
     // Deduplicate hero cards AND ensure hero + board never contain identical cards (can happen from noisy OCR)

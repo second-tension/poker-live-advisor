@@ -36,6 +36,8 @@ export class HandStateMachine {
   private handVpipRecorded = new Set<number>();
   private handPfrRecorded = new Set<number>();
   private latestAdvice: OperationalAdvice | null = null;
+  private heroFoldedCurrentHand = false;
+  private handCycleStage: 'waiting_deal' | 'in_hand' | 'folded' = 'waiting_deal';
 
   public resetSession(): void {
     this.prevSnapshot = null;
@@ -47,6 +49,8 @@ export class HandStateMachine {
     this.handVpipRecorded.clear();
     this.handPfrRecorded.clear();
     this.latestAdvice = null;
+    this.heroFoldedCurrentHand = false;
+    this.handCycleStage = 'waiting_deal';
   }
 
   public getState(): {
@@ -106,6 +110,12 @@ export class HandStateMachine {
     const prevHeroKey = prev.heroCards.map(cardKey).sort().join(',');
     const nextHeroKey = next.heroCards.map(cardKey).sort().join(',');
     if (prevHeroKey && nextHeroKey && prevHeroKey !== nextHeroKey) return true;
+    // New hand also begins if Hero previously had 0 cards (folded / hand ended) and 2 new hole cards are now dealt
+    if (prev.heroCards.length === 0 && next.heroCards.length === 2 && this.heroFoldedCurrentHand) return true;
+    // Or if pot dropped sharply preflop with 2 Hero cards dealt
+    if (next.boardCards.length === 0 && prev.pot > next.bigBlind * 4 && next.pot > 0 && next.pot <= next.bigBlind * 2 && next.heroCards.length === 2 && prev.heroCards.length < 2) {
+      return true;
+    }
 
     return false;
   }
@@ -121,7 +131,20 @@ export class HandStateMachine {
     const newHand = this.isNewHand(this.prevSnapshot, snapshot);
     const nextStreet = this.detectStreet(snapshot.boardCards.length);
 
+    // Detect if Hero just folded (Hero previously had 2 hole cards, now has 0 hole cards -> hand finished for Hero)
+    if (!newHand && this.prevSnapshot && this.prevSnapshot.heroCards.length === 2 && snapshot.heroCards.length === 0) {
+      this.heroFoldedCurrentHand = true;
+      this.handCycleStage = 'folded';
+      const heroSeat = snapshot.seats.find((s) => s.isHero);
+      const alreadyLoggedFold = this.currentActions.some((a) => a.seatIndex === (heroSeat?.seatIndex ?? 0) && a.action === 'fold');
+      if (heroSeat && !alreadyLoggedFold) {
+        this.pushAction(snapshot, heroSeat, 'fold', 0);
+      }
+    }
+
     if (newHand) {
+      this.heroFoldedCurrentHand = false;
+      this.handCycleStage = snapshot.heroCards.length === 2 ? 'in_hand' : 'waiting_deal';
       // Archive previous hand if it had actions or cards
       if (this.prevSnapshot && (this.currentActions.length > 0 || this.prevSnapshot.heroCards.length === 2)) {
         this.completedHands.unshift({
@@ -139,7 +162,10 @@ export class HandStateMachine {
         }
       }
 
-      this.currentHandNumber = snapshot.handNumber > 0 ? snapshot.handNumber : this.currentHandNumber + 1;
+      this.currentHandNumber =
+        snapshot.handNumber > this.currentHandNumber
+          ? snapshot.handNumber
+          : this.currentHandNumber + 1;
       this.currentStreet = nextStreet;
       this.currentActions = [];
       this.currentHandStartedAt = snapshot.timestamp;
@@ -161,6 +187,9 @@ export class HandStateMachine {
         }
       }
     } else if (this.prevSnapshot) {
+      if (snapshot.heroCards.length === 2 && this.handCycleStage === 'waiting_deal') {
+        this.handCycleStage = 'in_hand';
+      }
       const streetChanged = nextStreet !== this.currentStreet;
       const bb = Math.max(0.01, snapshot.bigBlind);
       const prevMaxBet = Math.max(...this.prevSnapshot.seats.map((s) => s.bet), 0);

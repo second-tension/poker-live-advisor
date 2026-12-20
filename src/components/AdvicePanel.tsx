@@ -33,6 +33,8 @@ export const AdvicePanel: React.FC<AdvicePanelProps> = ({ advice, street, handNu
         return 'bg-amber-500/15 border-amber-500/50 text-amber-300';
       case 'FOLD':
         return 'bg-rose-500/15 border-rose-500/50 text-rose-300';
+      case 'WAIT':
+        return 'bg-slate-800/70 border-slate-600/60 text-slate-300';
     }
   })();
 

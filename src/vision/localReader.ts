@@ -205,10 +205,22 @@ export function hasCardFace(canvas: HTMLCanvasElement, roi: RoiBox): boolean {
   const variance = Math.max(0, sumLumSq / total - mean * mean);
   const stdDev = Math.sqrt(variance);
 
-  // Classic white/light card face
-  if (brightPixels / total > 0.22 && stdDev > 18) return true;
-  // Colored-face card (e.g. solid red/blue/green/dark card with crisp white text)
-  if (brightPixels / total > 0.06 && saturatedOrDarkContrast / total > 0.35 && stdDev > 34) {
+  // Classic white/light card face: require actual neutral white paper (`lum > 185 && sat < 45`)
+  // so dark grey nameplates + silver outline + green felt / red card backs NEVER trigger a false positive after Hero folds!
+  let whitePaperPixels = 0;
+  for (let i = 0; i < img.data.length; i += 4) {
+    const r = img.data[i];
+    const g = img.data[i + 1];
+    const b = img.data[i + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    if (lum > 185 && sat < 45) whitePaperPixels++;
+  }
+  const whitePaperRatio = whitePaperPixels / total;
+
+  if (whitePaperRatio > 0.28 && stdDev > 18) return true;
+  // Colored-face card (only if four-color/colored deck theme with crisp bright glyphs AND high contrast, not a dark nameplate)
+  if (whitePaperRatio > 0.14 && brightPixels / total > 0.18 && saturatedOrDarkContrast / total > 0.35 && stdDev > 36) {
     return true;
   }
   return false;
@@ -792,8 +804,8 @@ export interface ActionBarReadResult {
 }
 
 export function getActionBarZone(potRoi: RoiBox): RoiBox {
-  const x = Math.max(0, potRoi.x - 0.16);
-  const w = Math.min(0.66, 1 - x);
+  const x = Math.max(0, potRoi.x - 0.30);
+  const w = Math.min(0.88, 1 - x);
   return {
     id: 'ps_action_bar',
     label: 'PS Action Bar',
@@ -1041,7 +1053,7 @@ export async function readPokerStarsActionBar(
 
     let resolved = false;
     if (lineBands.length >= 2) {
-      // 2-line button: top line is action word ("Call", "Raise to", "Bet", "All In"), bottom line is amount ("€0.04", "€0.12")
+      // 2-line button: top line is action word ("Call", "Check", "Raise to", "Bet", "All In"), bottom line is amount ("€0.04", "€0.12")
       const topAct = matchActionBadgeFast(mask, w, lineBands[0]);
       const botNum = matchNumericBandFast(mask, w, lineBands[1]);
       if (topAct === 'fold') {
@@ -1050,7 +1062,7 @@ export async function readPokerStarsActionBar(
         resolved = true;
       } else if (topAct === 'check') {
         state.canCheck = true;
-        state.labels.push('Check');
+        state.labels.push(botNum ? `Check (${botNum.value})` : 'Check');
         resolved = true;
       } else if (topAct === 'call' && botNum) {
         state.callAmount = botNum.value;
@@ -1591,7 +1603,30 @@ export async function readCardRoiWithDebug(
   const cornerH = Math.max(16, Math.floor(cropped.height * (roi.category === 'hero_card' ? 0.60 : 0.56)));
   const cornerImg = cctx.getImageData(startX, 0, cornerW, cornerH);
   const { mask, width, height, isInverted } = extractForegroundMask(cornerImg);
-  // Zero out outer non-card pixels on Hero cards where a tilted card sits over green/dark felt or red card-back edges:
+  // Also check if `hero_1` slice has NO `hasCardFace` or failed to read a clear rank:
+  // If `rank` is null, return `detectedCard: null` (never invent a rank); furthermore, for `hero_card`, require at least 12% neutral white card paper inside the corner crop so dark folded nameplates never pass `hasCardFace` edge cases.
+  if (roi.category === 'hero_card' && !isInverted) {
+    let whiteCornerPx = 0;
+    for (let i = 0; i < width * height; i++) {
+      const p = i * 4;
+      const r = cornerImg.data[p];
+      const g = cornerImg.data[p + 1];
+      const b = cornerImg.data[p + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      if (lum > 185 && sat < 45) whiteCornerPx++;
+    }
+    if (whiteCornerPx / Math.max(1, width * height) < 0.18) {
+      return {
+        roiId: roi.id,
+        label: roi.label,
+        hasCard: false,
+        rawRankText: '',
+        confidence: 0,
+        detectedCard: null,
+      };
+    }
+  }
   // If a pixel isn't white card paper AND isn't inside/surrounded by white card paper within +/-6px horizontally,
   // it's felt/shadow outside the tilted card edge, never a rank or suit pip!
   if (roi.category === 'hero_card' && !isInverted) {
@@ -1863,7 +1898,7 @@ export async function readCardRoiWithDebug(
       }
       if (idx === segs.length - 1 && segs.length > 1) {
         const gapFromPrev = s.x0 - segs[idx - 1].x1;
-        const isRightBorder = segW <= 3 && gapFromPrev >= 3;
+  const isRightBorder = segW <= 3 && gapFromPrev >= 3;
         if (isRightBorder) return false;
       }
       return true;
@@ -1883,10 +1918,6 @@ export async function readCardRoiWithDebug(
 
   const finalRankBox =
     bands.length === 1 && bandWidth > bandHeight * 1.45 ? effectiveRankBox : cleanRankBox;
-
-  const rankW = finalRankBox.x1 - finalRankBox.x0 + 1;
-  const rankH = finalRankBox.y1 - finalRankBox.y0 + 1;
-  const rankAspectRatio = rankW / Math.max(1, rankH);
 
   // On Hero cards (`hero_1` tilted -5..-9 deg, `hero_2` tilted +4..+8 deg), also test deskewed rank box if primary match is low confidence!
   const matchBestRankOrientation = (
@@ -1936,126 +1967,7 @@ export async function readCardRoiWithDebug(
     return best;
   };
 
-  const paddedRankCanvas = buildPaddedRankCanvas(mask, width, finalRankBox);
-  const fastMatch = matchBestRankOrientation(mask, width, finalRankBox);
-
-  let rank: Rank | null = null;
-  let rawRankText = '';
-  let confidence = 0;
-
-  // Reject `0` / `T` hallucination when the glyph is actually a single digit like `3`, `5`, `6`, `8`, `9`!
-  // On `3♠` in `9♣ 3♠` (screenshot: `9s Tc`):
-  // Why was `3` misread as `T` (`10`)?!
-  // Look closely at `hasTwoHorizontalComponents`:
-  // On `3`, if the top-left curve or center horizontal bar of `3` had a thin anti-aliased gap OR if the left border sliver of Card 2 leaked into `finalRankBox`,
-  // `hasTwoHorizontalComponents` saw 2 segments (left sliver/dot + right `3`) OR `fastMatch` matched `T` (`10`)!
-  // Check STRICTLY for `10`:
-  // A true `'10'` MUST have:
-  // 1) Left component width >= 15% of `finalRankBox` width AND left component height >= 70% of `finalRankBox` height (vertical stem of `'1'`)
-  // 2) Right component width >= 35% of `finalRankBox` width AND right component is a wide oval (`>= 75%` height)
-  // 3) Overall `rankAspectRatio >= 0.72`!
-  // A single curved digit like `'3'` or `'9'` has `rankAspectRatio ~ 0.50..0.68` and NEVER has a full-height vertical left stem separated by a clean full-height white column from a closed oval `'0'`!
-  const hasTwoHorizontalComponents = (() => {
-    const rw = finalRankBox.x1 - finalRankBox.x0 + 1;
-    const rh = finalRankBox.y1 - finalRankBox.y0 + 1;
-    if (rw < 8 || rh < 8 || rw / rh < 0.66) return false;
-
-    const colHits = new Int32Array(rw);
-    for (let dx = 0; dx < rw; dx++) {
-      let hits = 0;
-      for (let y = finalRankBox.y0; y <= finalRankBox.y1; y++) {
-        if (mask[y * width + (finalRankBox.x0 + dx)]) hits++;
-      }
-      colHits[dx] = hits;
-    }
-
-    // Find full-height column gap (`hits === 0`) OR very thin anti-aliased saddle (`hits <= 1`) between x = 14%..55% of rw
-    let gapX = -1;
-    for (let dx = Math.floor(rw * 0.14); dx <= Math.floor(rw * 0.55); dx++) {
-      if (colHits[dx] <= 1) {
-        gapX = dx;
-        break;
-      }
-    }
-    if (gapX < 0) return false;
-
-    // Verify left component ('1') spans at least 65% of box height (not a tiny dot/serif of '3') and is >= 2px wide
-    let leftCols = 0;
-    let leftMinY = rh;
-    let leftMaxY = -1;
-    for (let dx = 0; dx < gapX; dx++) {
-      if (colHits[dx] > 0) leftCols++;
-      for (let dy = 0; dy < rh; dy++) {
-        if (mask[(finalRankBox.y0 + dy) * width + (finalRankBox.x0 + dx)]) {
-          if (dy < leftMinY) leftMinY = dy;
-          if (dy > leftMaxY) leftMaxY = dy;
-        }
-      }
-    }
-    const leftSpanH = leftMaxY >= leftMinY ? leftMaxY - leftMinY + 1 : 0;
-
-    // Verify right component ('0') spans at least 75% of box height and is at least 35% of total width
-    let rightCols = 0;
-    let rightMinY = rh;
-    let rightMaxY = -1;
-    for (let dx = gapX + 1; dx < rw; dx++) {
-      if (colHits[dx] > 0) rightCols++;
-      for (let dy = 0; dy < rh; dy++) {
-        if (mask[(finalRankBox.y0 + dy) * width + (finalRankBox.x0 + dx)]) {
-          if (dy < rightMinY) rightMinY = dy;
-          if (dy > rightMaxY) rightMaxY = dy;
-        }
-      }
-    }
-    const rightSpanH = rightMaxY >= rightMinY ? rightMaxY - rightMinY + 1 : 0;
-
-    return (
-      leftCols >= 2 &&
-      leftSpanH >= rh * 0.65 &&
-      rightCols >= Math.max(4, Math.floor(rw * 0.35)) &&
-      rightSpanH >= rh * 0.75
-    );
-  })();
-
-  const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.68 && hasTwoHorizontalComponents);
-  const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.48 && rankAspectRatio <= 0.78 && !hasTwoHorizontalComponents);
-  const fastJValid = fastMatch?.rank !== 'J' || rankAspectRatio <= 0.72;
-  const fastFourValid = fastMatch?.rank !== '4' || rankAspectRatio >= 0.45;
-  const fastThreshold = roi.category === 'hero_card' ? 0.72 : 0.76;
-  if (fastMatch && fastMatch.score >= fastThreshold && fastTenValid && fastEightValid && fastJValid && fastFourValid) {
-    rank = fastMatch.rank;
-    rawRankText = fastMatch.angle ? `TPL(${fastMatch.angle}°):${fastMatch.rank}` : `TPL:${fastMatch.rank}`;
-    confidence = Math.round(fastMatch.score * 100);
-  } else {
-    const worker = await getRankWorker();
-    const { data } = await worker.recognize(paddedRankCanvas);
-    rawRankText = data.text.trim();
-    confidence = Math.round(data.confidence ?? 0);
-    // Reject 0% / ultra-low confidence hallucinations (e.g. raw="1", 0% on card back)
-    rank = confidence >= 25 ? normalizeRankText(rawRankText) : null;
-
-      // If rank+suit merged OR '10' was split into '1' and '0' where Tesseract saw '1', check horizontal components!
-      if (hasTwoHorizontalComponents && (rank === '8' || rank === '6' || rank === 'Q' || rank === 'J' || rank === null)) {
-        rank = 'T';
-      } else if (rawRankText.replace(/\s+/g, '').startsWith('10') || rawRankText.replace(/\s+/g, '') === '1O') {
-        rank = 'T';
-      } else if (
-        rank === 'T' &&
-        !hasTwoHorizontalComponents &&
-        rankAspectRatio < 0.72 &&
-        !rawRankText.includes('10') &&
-        !rawRankText.toUpperCase().includes('T')
-      ) {
-        rank = /[1IL]/.test(rawRankText.toUpperCase()) ? 'J' : null;
-      }
-
-    if (!rank && fastMatch && fastMatch.score >= 0.52 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.68 && hasTwoHorizontalComponents)) && (fastMatch.rank !== '4' || rankAspectRatio >= 0.45)) {
-      rank = fastMatch.rank;
-      rawRankText = `TPL~:${fastMatch.rank}`;
-      confidence = Math.round(fastMatch.score * 100);
-    }
-  }
-
+  // Pre-split merged rank+pip vertically BEFORE template matching / Tesseract so a fused `10♣` or `7♠` never matches `K` or `4`!
   const resolvedRankBox = (() => {
     const rw = finalRankBox.x1 - finalRankBox.x0 + 1;
     const rh = finalRankBox.y1 - finalRankBox.y0 + 1;
@@ -2084,20 +1996,130 @@ export async function readCardRoiWithDebug(
     }
     return finalRankBox;
   })();
-  if (resolvedRankBox !== finalRankBox) {
-    const upperMatch = matchBestRankOrientation(mask, width, resolvedRankBox);
-    const upperW = resolvedRankBox.x1 - resolvedRankBox.x0 + 1;
-    const upperH = resolvedRankBox.y1 - resolvedRankBox.y0 + 1;
-    const upperAr = upperW / Math.max(1, upperH);
-    if (
-      upperMatch &&
-      upperMatch.score >= 0.72 &&
-      (upperMatch.rank !== 'T' || upperAr >= 0.68) &&
-      Math.round(upperMatch.score * 100) >= confidence
-    ) {
-      rank = upperMatch.rank;
-      rawRankText = `TPL^:${upperMatch.rank}`;
-      confidence = Math.round(upperMatch.score * 100);
+
+  const activeRankBox = resolvedRankBox;
+  const rankW = activeRankBox.x1 - activeRankBox.x0 + 1;
+  const rankH = activeRankBox.y1 - activeRankBox.y0 + 1;
+  const rankAspectRatio = rankW / Math.max(1, rankH);
+
+  const paddedRankCanvas = buildPaddedRankCanvas(mask, width, activeRankBox);
+  const fastMatch = matchBestRankOrientation(mask, width, activeRankBox);
+
+  let rank: Rank | null = null;
+  let rawRankText = '';
+  let confidence = 0;
+
+  // Reject `0` / `T` hallucination when the glyph is actually a single digit like `3`, `5`, `6`, `8`, `9`!
+  // On `3♠` in `9♣ 3♠` (screenshot: `9s Tc`):
+  // Why was `3` misread as `T` (`10`)?!
+  // Look closely at `hasTwoHorizontalComponents`:
+  // On `3`, if the top-left curve or center horizontal bar of `3` had a thin anti-aliased gap OR if the left border sliver of Card 2 leaked into `finalRankBox`,
+  // `hasTwoHorizontalComponents` saw 2 segments (left sliver/dot + right `3`) OR `fastMatch` matched `T` (`10`)!
+  // Check STRICTLY for `10`:
+  // A true `'10'` MUST have:
+  // 1) Left component width >= 15% of `finalRankBox` width AND left component height >= 70% of `finalRankBox` height (vertical stem of `'1'`)
+  // 2) Right component width >= 35% of `finalRankBox` width AND right component is a wide oval (`>= 75%` height)
+  // 3) Overall `rankAspectRatio >= 0.72`!
+  // A single curved digit like `'3'` or `'9'` has `rankAspectRatio ~ 0.50..0.68` and NEVER has a full-height vertical left stem separated by a clean full-height white column from a closed oval `'0'`!
+  const hasTwoHorizontalComponents = (() => {
+    const rw = activeRankBox.x1 - activeRankBox.x0 + 1;
+    const rh = activeRankBox.y1 - activeRankBox.y0 + 1;
+    if (rw < 8 || rh < 8 || rw / rh < 0.62) return false;
+
+    const colHits = new Int32Array(rw);
+    for (let dx = 0; dx < rw; dx++) {
+      let hits = 0;
+      for (let y = activeRankBox.y0; y <= activeRankBox.y1; y++) {
+        if (mask[y * width + (activeRankBox.x0 + dx)]) hits++;
+      }
+      colHits[dx] = hits;
+    }
+
+    // Find full-height column gap (`hits === 0`) OR very thin anti-aliased saddle (`hits <= 1`) between x = 14%..55% of rw
+    let gapX = -1;
+    for (let dx = Math.floor(rw * 0.14); dx <= Math.floor(rw * 0.55); dx++) {
+      if (colHits[dx] <= 1) {
+        gapX = dx;
+        break;
+      }
+    }
+    if (gapX < 0) return false;
+
+    // Verify left component ('1') spans at least 65% of box height (not a tiny dot/serif of '3') and is >= 2px wide
+    let leftCols = 0;
+    let leftMinY = rh;
+    let leftMaxY = -1;
+    for (let dx = 0; dx < gapX; dx++) {
+      if (colHits[dx] > 0) leftCols++;
+      for (let dy = 0; dy < rh; dy++) {
+        if (mask[(activeRankBox.y0 + dy) * width + (activeRankBox.x0 + dx)]) {
+          if (dy < leftMinY) leftMinY = dy;
+          if (dy > leftMaxY) leftMaxY = dy;
+        }
+      }
+    }
+    const leftSpanH = leftMaxY >= leftMinY ? leftMaxY - leftMinY + 1 : 0;
+
+    // Verify right component ('0') spans at least 75% of box height and is at least 35% of total width
+    let rightCols = 0;
+    let rightMinY = rh;
+    let rightMaxY = -1;
+    for (let dx = gapX + 1; dx < rw; dx++) {
+      if (colHits[dx] > 0) rightCols++;
+      for (let dy = 0; dy < rh; dy++) {
+        if (mask[(activeRankBox.y0 + dy) * width + (activeRankBox.x0 + dx)]) {
+          if (dy < rightMinY) rightMinY = dy;
+          if (dy > rightMaxY) rightMaxY = dy;
+        }
+      }
+    }
+    const rightSpanH = rightMaxY >= rightMinY ? rightMaxY - rightMinY + 1 : 0;
+
+    return (
+      leftCols >= 2 &&
+      leftSpanH >= rh * 0.65 &&
+      rightCols >= Math.max(4, Math.floor(rw * 0.35)) &&
+      rightSpanH >= rh * 0.75
+    );
+  })();
+
+  const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.62 && hasTwoHorizontalComponents);
+  const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.48 && rankAspectRatio <= 0.78 && !hasTwoHorizontalComponents);
+  const fastJValid = fastMatch?.rank !== 'J' || rankAspectRatio <= 0.72;
+  const fastFourValid = fastMatch?.rank !== '4' || rankAspectRatio >= 0.45;
+  const fastKValid = fastMatch?.rank !== 'K' || !hasTwoHorizontalComponents;
+  const fastThreshold = roi.category === 'hero_card' ? 0.72 : 0.76;
+  if (fastMatch && fastMatch.score >= fastThreshold && fastTenValid && fastEightValid && fastJValid && fastFourValid && fastKValid) {
+    rank = fastMatch.rank;
+    rawRankText = fastMatch.angle ? `TPL(${fastMatch.angle}°):${fastMatch.rank}` : `TPL:${fastMatch.rank}`;
+    confidence = Math.round(fastMatch.score * 100);
+  } else {
+    const worker = await getRankWorker();
+    const { data } = await worker.recognize(paddedRankCanvas);
+    rawRankText = data.text.trim();
+    confidence = Math.round(data.confidence ?? 0);
+    // Reject 0% / ultra-low confidence hallucinations (e.g. raw="1", 0% on card back)
+    rank = confidence >= 25 ? normalizeRankText(rawRankText) : null;
+
+      // If rank+suit merged OR '10' was split into '1' and '0' where Tesseract saw '1', check horizontal components!
+      if (hasTwoHorizontalComponents && (rank === '8' || rank === '6' || rank === 'Q' || rank === 'J' || rank === 'K' || rank === null)) {
+        rank = 'T';
+      } else if (rawRankText.replace(/\s+/g, '').startsWith('10') || rawRankText.replace(/\s+/g, '') === '1O') {
+        rank = 'T';
+      } else if (
+        rank === 'T' &&
+        !hasTwoHorizontalComponents &&
+        rankAspectRatio < 0.72 &&
+        !rawRankText.includes('10') &&
+        !rawRankText.toUpperCase().includes('T')
+      ) {
+        rank = /[1IL]/.test(rawRankText.toUpperCase()) ? 'J' : null;
+      }
+
+    if (!rank && fastMatch && fastMatch.score >= 0.56 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.62 && hasTwoHorizontalComponents)) && (fastMatch.rank !== '4' || rankAspectRatio >= 0.45) && (fastMatch.rank !== 'K' || !hasTwoHorizontalComponents)) {
+      rank = fastMatch.rank;
+      rawRankText = `TPL~:${fastMatch.rank}`;
+      confidence = Math.round(fastMatch.score * 100);
     }
   }
 
@@ -2143,9 +2165,9 @@ export async function readCardRoiWithDebug(
   const resolvedPipBox = (() => {
     if (pipBox) return pipBox;
     const belowRank = findTightForegroundBox(mask, width, height, {
-      x0: Math.max(0, finalRankBox.x0 - 3),
-      y0: Math.min(height - 1, finalRankBox.y1 + 2),
-      x1: Math.min(width - 1, finalRankBox.x1 + 6),
+      x0: Math.max(0, activeRankBox.x0 - 3),
+      y0: Math.min(height - 1, activeRankBox.y1 + 2),
+      x1: Math.min(width - 1, activeRankBox.x1 + 6),
       y1: height - 1,
     });
     if (belowRank && belowRank.y1 - belowRank.y0 + 1 >= 6) return belowRank;

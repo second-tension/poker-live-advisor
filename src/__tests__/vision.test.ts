@@ -125,6 +125,61 @@ describe('Local Vision Reader Helpers', () => {
     expect(adapted.rois.length).toBe(DEFAULT_6MAX_ROIS.length);
   });
 
+  it('tracks Hero hand lifecycle: WAIT on post-fold empty cards and new hand on 2 fresh Hero cards', async () => {
+    const { HandStateMachine } = await import('../engine/handStateMachine');
+    const sm = new HandStateMachine();
+    const baseSeats = [
+      { seatIndex: 0, name: 'Hero', stack: 2.0, bet: 0.02, inHand: true, isHero: true, isDealer: false, isActiveTurn: true, hasActedThisStreet: false, position: 'UTG' as const },
+      { seatIndex: 1, name: 'Seat 2', stack: 2.0, bet: 0.02, inHand: true, isHero: false, isDealer: false, isActiveTurn: false, hasActedThisStreet: true, position: 'MP' as const },
+    ];
+    const r1 = sm.processSnapshot({
+      timestamp: 1000,
+      handNumber: 1,
+      smallBlind: 0.01,
+      bigBlind: 0.02,
+      pot: 0.05,
+      heroCards: [{ rank: 'T', suit: 'c' }, { rank: '7', suit: 's' }],
+      boardCards: [],
+      dealerSeat: 3,
+      seats: baseSeats,
+      source: 'screen',
+    });
+    expect(r1.handNumber).toBe(1);
+    expect(r1.advice.action).not.toBe('WAIT');
+
+    // Hero folds -> 0 hero cards, should record fold and switch to WAIT (not CHECK!)
+    const r2 = sm.processSnapshot({
+      timestamp: 2000,
+      handNumber: 1,
+      smallBlind: 0.01,
+      bigBlind: 0.02,
+      pot: 0.40,
+      heroCards: [],
+      boardCards: [{ rank: 'K', suit: 'c' }, { rank: '4', suit: 'd' }, { rank: '7', suit: 's' }],
+      dealerSeat: 3,
+      seats: baseSeats,
+      source: 'screen',
+    });
+    expect(r2.advice.action).toBe('WAIT');
+    expect(r2.actions.some((a) => a.seatIndex === 0 && a.action === 'fold')).toBe(true);
+
+    // New hand dealt (even if dealer seat missed) -> 2 fresh Hero cards start Hand #2!
+    const r3 = sm.processSnapshot({
+      timestamp: 3000,
+      handNumber: 1,
+      smallBlind: 0.01,
+      bigBlind: 0.02,
+      pot: 0.03,
+      heroCards: [{ rank: 'A', suit: 's' }, { rank: 'Q', suit: 'h' }],
+      boardCards: [],
+      dealerSeat: 3,
+      seats: baseSeats,
+      source: 'screen',
+    });
+    expect(r3.handNumber).toBe(2);
+    expect(r3.advice.action).not.toBe('WAIT');
+  });
+
   it('computes bottom PokerStars action bar ROI below pot and uses actionBar toCall in decisionEngine', () => {
     const potRoi = DEFAULT_6MAX_ROIS.find((r) => r.id === 'pot')!;
     const zone = getActionBarZone(potRoi);

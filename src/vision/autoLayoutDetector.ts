@@ -255,7 +255,7 @@ function findCardComponentsInZone(
   ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, dw, dh);
   const data = ctx.getImageData(0, 0, dw, dh).data;
 
-  // Mask pixels belonging to card faces (bright white/cream surfaces, >= 165 handles slight WebRTC compression/dimming)
+  // Mask pixels belonging to card faces: white/cream/neutral paper ONLY (low saturation so green felt or colored avatars/logos never merge, >= 182 lum so bright grey nameplate text/icons on folded seats are never mistaken for white cards!)
   const mask = new Uint8Array(dw * dh);
   for (let i = 0; i < dw * dh; i++) {
     const p = i * 4;
@@ -263,7 +263,8 @@ function findCardComponentsInZone(
     const g = data[p + 1];
     const b = data[p + 2];
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    if (lum > 165) mask[i] = 1;
+    const sat = Math.max(r, g, b) - Math.min(r, g, b);
+    if (lum > 182 && sat < 42) mask[i] = 1;
   }
 
   const visited = new Uint8Array(dw * dh);
@@ -310,8 +311,9 @@ function findCardComponentsInZone(
 
       const w = maxX - minX + 1;
       const h = maxY - minY + 1;
-      // Lower min width to 4px and min area to 20px so narrow exposed left hole cards (e.g. 8♦ behind 3♥) are never dropped!
-      if (area >= 20 && w >= 4 && h >= 18 && h <= dh * 0.92 && w <= dw * 0.45) {
+      // Filter out non-card bright patches (nameplate borders/text): real playing cards have substantial white fill (`area / bbox >= 0.45`) and height >= 20px
+      const fillRatio = area / Math.max(1, w * h);
+      if (area >= 40 && w >= 5 && h >= 20 && h <= dh * 0.92 && w <= dw * 0.45 && fillRatio >= 0.45) {
         rects.push({
           x0: zone.x + (minX / dw) * zone.w,
           y0: zone.y + (minY / dh) * zone.h,
@@ -786,12 +788,13 @@ export function autoAdaptRoisToFrame(
 
   const pxAspect = canvas.width > 0 && canvas.height > 0 ? canvas.width / canvas.height : 16 / 9;
 
-  // On PokerStars, Hero cards sit around `x = feltX + 0.20..0.58 * feltW`, `y = feltY + 0.56..1.10 * feltH`.
+  // On PokerStars, Hero cards sit around `x = feltX + 0.24..0.58 * feltW`, `y = feltY + 0.62..1.02 * feltH`.
+  // Keeping y >= feltY + 0.62 prevents the Flop board cards (which sit at y ~ feltY + 0.35..0.58) from ever leaking into heroZone when Hero has folded!
   const heroZone = {
-    x: feltX + feltW * 0.20,
-    y: feltY + feltH * 0.56,
-    w: feltW * 0.38,
-    h: Math.min(1 - (feltY + feltH * 0.56), feltH * 0.54),
+    x: feltX + feltW * 0.24,
+    y: feltY + feltH * 0.62,
+    w: feltW * 0.34,
+    h: Math.min(1 - (feltY + feltH * 0.62), feltH * 0.42),
   };
   const rawHeroRects = findCardComponentsInZone(canvas, heroZone).filter(
     (rc) => rc.h >= feltH * 0.07 && rc.w >= feltW * 0.008 && rc.w <= feltW * 0.35,

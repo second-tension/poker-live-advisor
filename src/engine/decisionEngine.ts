@@ -187,8 +187,8 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
   // Handle incomplete hero cards gracefully
   if (snapshot.heroCards.length < 2) {
     return {
-      action: 'CHECK',
-      sizingLabel: 'In attesa carte',
+      action: 'WAIT',
+      sizingLabel: 'In attesa nuove carte',
       sizingAmount: 0,
       sizingBB: 0,
       confidence: 'Bassa',
@@ -197,7 +197,7 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
       requiredEquityPct,
       spr,
       evEstimateBB: 0,
-      handStrength: 'Carte Hero non ancora rilevate',
+      handStrength: 'Mano conclusa / In attesa di 2 carte Hero',
       boardTexture,
       draws,
       preflopContext: street === 'preflop' ? preflopContext : null,
@@ -205,9 +205,9 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
       aggressorPosition,
       heroHasInitiative,
       inPosition,
-      headline: 'In attesa delle 2 carte di Hero',
+      headline: 'In attesa delle 2 nuove carte di Hero',
       reasoning: [
-        'Premi Play e assicurati che le carte di Hero siano visibili o calibrate.',
+        'Nessuna coppia valida di carte Hero visibile: mano in chiusura o nuovo deal imminente.',
         `Stato piatto attuale: ${(potTotal / bb).toFixed(1)} BB (SPR ${spr}).`,
       ],
       tableDynamics,

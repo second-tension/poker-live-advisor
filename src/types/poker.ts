@@ -110,7 +110,7 @@ export interface DrawInfo {
   labels: string[];
 }
 
-export type RecommendedAction = 'FOLD' | 'CHECK' | 'CALL' | 'BET' | 'RAISE' | 'ALL-IN';
+export type RecommendedAction = 'WAIT' | 'FOLD' | 'CHECK' | 'CALL' | 'BET' | 'RAISE' | 'ALL-IN';
 
 export type PreflopContext =
   | 'unopened'
