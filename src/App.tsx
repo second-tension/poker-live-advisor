@@ -16,6 +16,7 @@ import { warmupOcrWorkers } from './vision/localReader';
 import { ScreenTableReader } from './vision/screenReader';
 import { PokerTableView } from './components/PokerTableView';
 import { AdvicePanel } from './components/AdvicePanel';
+import { StrategyBreakdownPanel } from './components/StrategyBreakdownPanel';
 import { TimelineAndStats } from './components/TimelineAndStats';
 import { CardPickerModal } from './components/CardPickerModal';
 import {
@@ -653,103 +654,108 @@ export function App() {
         </div>
       </header>
 
-      {/* Main Content: Live Capture Box TOP + Operational Advice DIRECTLY BELOW */}
-      <main className="max-w-6xl w-full mx-auto px-4 py-4 space-y-4 flex-1">
-        {/* 1. Live Stream Preview Box (already configured for deck & Turbo 250ms) */}
-        <section className="bg-slate-900/80 border border-slate-800 rounded-2xl p-3">
-          <div className="relative w-full aspect-video max-h-[420px] bg-slate-950 rounded-xl border border-slate-800 overflow-hidden">
-            <video
-              ref={previewVideoRef}
-              autoPlay
-              playsInline
-              muted
-              className={`w-full h-full object-contain ${hasStream && !loadedVideoName ? 'block' : 'hidden'}`}
-            />
-            {loadedVideoName && loadedVideoUrlRef.current && (
+      {/* Main Content: Live Left + Parsed Table & Operational Callout Right + Strategy Breakdown Below */}
+      <main className="max-w-7xl w-full mx-auto px-4 py-4 space-y-4 flex-1">
+        {/* 1. Top Row: Live Stream Preview LEFT + Parsed Table & Compact Operational Callout RIGHT */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+          <section className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-3 flex flex-col">
+            <div className="relative w-full aspect-video flex-1 min-h-[300px] bg-slate-950 rounded-xl border border-slate-800 overflow-hidden">
               <video
-                ref={fileVideoRef}
-                src={loadedVideoUrlRef.current}
+                ref={previewVideoRef}
                 autoPlay
-                controls
-                loop
                 playsInline
                 muted
-                onLoadedData={() => {
-                  void runScreenScan(true);
-                }}
-                onSeeked={() => {
-                  void runScreenScan(true);
-                }}
-                className="w-full h-full object-contain block"
+                className={`w-full h-full object-contain ${hasStream && !loadedVideoName ? 'block' : 'hidden'}`}
               />
-            )}
-            {loadedImageUrl && !loadedVideoName && (
-              <img src={loadedImageUrl} alt="Test frame" className="w-full h-full object-contain block" />
-            )}
-            {!hasStream && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-4 text-slate-400">
-                <p className="text-sm font-semibold text-slate-200">
-                  Riquadro Registrazione Tavolo (Turbo 80ms • Auto-Adattamento Attivo)
-                </p>
-                <p className="text-xs text-slate-500 mt-1">
-                  Premi <span className="text-emerald-400 font-semibold">Play</span> e seleziona la finestra di PokerStars.
-                </p>
-              </div>
-            )}
-            {hasStream && showOverlayBoxes && (
-              <div className="absolute inset-0 pointer-events-none">
-                {rois.map((roi) => (
-                  <div
-                    key={roi.id}
-                    style={{
-                      left: `${roi.x * 100}%`,
-                      top: `${roi.y * 100}%`,
-                      width: `${roi.w * 100}%`,
-                      height: `${roi.h * 100}%`,
-                    }}
-                    className="absolute border border-emerald-400/70 rounded text-[9px] text-emerald-300 font-semibold"
-                  >
-                    <span className="bg-slate-950/75 px-1 rounded">{roi.label}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-          {lastDiagnosticSummary && (
-            <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-slate-950/90 border border-slate-800 text-[11px] font-mono text-slate-300 flex items-center justify-between gap-2 overflow-x-auto">
-              <span className="truncate">{lastDiagnosticSummary}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(lastDiagnosticSummary);
-                }}
-                className="shrink-0 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] cursor-pointer"
-              >
-                Copia diag
-              </button>
+              {loadedVideoName && loadedVideoUrlRef.current && (
+                <video
+                  ref={fileVideoRef}
+                  src={loadedVideoUrlRef.current}
+                  autoPlay
+                  controls
+                  loop
+                  playsInline
+                  muted
+                  onLoadedData={() => {
+                    void runScreenScan(true);
+                  }}
+                  onSeeked={() => {
+                    void runScreenScan(true);
+                  }}
+                  className="w-full h-full object-contain block"
+                />
+              )}
+              {loadedImageUrl && !loadedVideoName && (
+                <img src={loadedImageUrl} alt="Test frame" className="w-full h-full object-contain block" />
+              )}
+              {!hasStream && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-4 text-slate-400">
+                  <p className="text-sm font-semibold text-slate-200">
+                    Riquadro Registrazione Tavolo (Turbo 80ms • Auto-Adattamento Attivo)
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Premi <span className="text-emerald-400 font-semibold">Play</span> e seleziona la finestra di PokerStars.
+                  </p>
+                </div>
+              )}
+              {hasStream && showOverlayBoxes && (
+                <div className="absolute inset-0 pointer-events-none">
+                  {rois.map((roi) => (
+                    <div
+                      key={roi.id}
+                      style={{
+                        left: `${roi.x * 100}%`,
+                        top: `${roi.y * 100}%`,
+                        width: `${roi.w * 100}%`,
+                        height: `${roi.h * 100}%`,
+                      }}
+                      className="absolute border border-emerald-400/70 rounded text-[9px] text-emerald-300 font-semibold"
+                    >
+                      <span className="bg-slate-950/75 px-1 rounded">{roi.label}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-          )}
-        </section>
+            {lastDiagnosticSummary && (
+              <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-slate-950/90 border border-slate-800 text-[11px] font-mono text-slate-300 flex items-center justify-between gap-2 overflow-x-auto">
+                <span className="truncate">{lastDiagnosticSummary}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(lastDiagnosticSummary);
+                  }}
+                  className="shrink-0 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[10px] cursor-pointer"
+                >
+                  Copia diag
+                </button>
+              </div>
+            )}
+          </section>
 
-        {/* 2. Operational Advice + Live Table State DIRECTLY BELOW the capture box */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          <div className="lg:col-span-7">
-            <AdvicePanel
-              advice={advice}
-              street={street}
-              handNumber={handNumber}
-              heroHasTurn={snapshot?.source === 'screen' ? snapshot.actionBar?.hasTurn : undefined}
-            />
-          </div>
-          <div className="lg:col-span-5">
+          <div className="lg:col-span-5 flex flex-col gap-3">
             <PokerTableView
               snapshot={snapshot}
               fourColorDeck={fourColorDeck}
               onEditHeroCard={(idx) => setCardPickerTarget({ type: 'hero', index: idx })}
               onEditBoardCard={(idx) => setCardPickerTarget({ type: 'board', index: idx })}
             />
+            <AdvicePanel
+              advice={advice}
+              street={street}
+              handNumber={handNumber}
+              heroHasTurn={snapshot?.source === 'screen' ? snapshot.actionBar?.hasTurn : undefined}
+              compact
+            />
           </div>
         </div>
+
+        {/* 2. Full-width Strategy in Use & Analysis (Bluff, Progetto Scala, Coppie, Metrics, Reasoning) */}
+        <StrategyBreakdownPanel
+          advice={advice}
+          street={street}
+          strategyMode={strategyMode}
+        />
 
         {/* 3. Opponent Call / Raise / Fold Feed & Stats */}
         <TimelineAndStats actions={actions} opponentStats={opponentStats} />

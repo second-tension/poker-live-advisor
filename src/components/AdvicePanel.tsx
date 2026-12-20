@@ -7,14 +7,21 @@ interface AdvicePanelProps {
   street: Street;
   handNumber: number;
   heroHasTurn?: boolean;
+  compact?: boolean;
 }
 
-export const AdvicePanel: React.FC<AdvicePanelProps> = ({ advice, street, handNumber, heroHasTurn }) => {
+export const AdvicePanel: React.FC<AdvicePanelProps> = ({
+  advice,
+  street,
+  handNumber,
+  heroHasTurn,
+  compact = false,
+}) => {
   if (!advice) {
     return (
-      <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-6 flex flex-col items-center justify-center text-center min-h-[260px]">
-        <Compass className="w-9 h-9 text-slate-600 mb-3" />
-        <h3 className="text-base font-semibold text-slate-200">Indicazioni Operative in Attesa</h3>
+      <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 flex flex-col items-center justify-center text-center min-h-[110px]">
+        <Compass className="w-7 h-7 text-slate-600 mb-2" />
+        <h3 className="text-sm font-semibold text-slate-200">Indicazione Operativa in Attesa</h3>
         <p className="text-xs text-slate-400 mt-1 max-w-sm">
           Premi <span className="text-emerald-400 font-semibold">Play</span> in alto e condividi la finestra del tavolo per ricevere le azioni in tempo reale.
         </p>
@@ -101,7 +108,9 @@ export const AdvicePanel: React.FC<AdvicePanelProps> = ({ advice, street, handNu
         </div>
       </div>
 
-      {/* Key Metrics */}
+      {!compact && (
+        <>
+          {/* Key Metrics */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         <div className="bg-slate-950/70 border border-slate-800/90 rounded-xl p-3">
           <div className="text-[11px] text-slate-400 uppercase tracking-wide">Equity vs Range</div>
@@ -183,6 +192,8 @@ export const AdvicePanel: React.FC<AdvicePanelProps> = ({ advice, street, handNu
           ))}
         </ul>
       </div>
+        </>
+      )}
     </div>
   );
 };
