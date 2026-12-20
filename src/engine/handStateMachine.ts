@@ -5,6 +5,7 @@ import {
   OpponentStats,
   PlayerActionEvent,
   SeatState,
+  StrategyMode,
   Street,
   TableSnapshot,
 } from '../types/poker';
@@ -38,6 +39,24 @@ export class HandStateMachine {
   private latestAdvice: OperationalAdvice | null = null;
   private heroFoldedCurrentHand = false;
   private handCycleStage: 'waiting_deal' | 'in_hand' | 'folded' = 'waiting_deal';
+  private strategyMode: StrategyMode = 'standard';
+
+  public setStrategyMode(mode: StrategyMode): void {
+    this.strategyMode = mode;
+    if (this.prevSnapshot) {
+      this.latestAdvice = generateOperationalAdvice({
+        snapshot: this.prevSnapshot,
+        street: this.currentStreet,
+        actions: this.currentActions,
+        opponentStats: this.opponentStats,
+        strategyMode: this.strategyMode,
+      });
+    }
+  }
+
+  public getStrategyMode(): StrategyMode {
+    return this.strategyMode;
+  }
 
   public resetSession(): void {
     this.prevSnapshot = null;
@@ -277,6 +296,7 @@ export class HandStateMachine {
       street: this.currentStreet,
       actions: this.currentActions,
       opponentStats: this.opponentStats,
+      strategyMode: this.strategyMode,
     });
 
     return {

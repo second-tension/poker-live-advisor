@@ -6,6 +6,7 @@ import {
   PreflopContext,
   RecommendedAction,
   SeatState,
+  StrategyMode,
   Street,
   TableSnapshot,
 } from '../types/poker';
@@ -26,6 +27,7 @@ export interface HandContextInput {
   street: Street;
   actions: PlayerActionEvent[];
   opponentStats: Map<number, OpponentStats>;
+  strategyMode?: StrategyMode;
 }
 
 function getHeroSeat(seats: SeatState[]): SeatState | undefined {
@@ -117,7 +119,8 @@ function isHeroInPosition(heroPos: Position6Max, activeOpponents: SeatState[]): 
 }
 
 export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdvice {
-  const { snapshot, street, actions, opponentStats } = ctx;
+  const { snapshot, street, actions, opponentStats, strategyMode = 'standard' } = ctx;
+  const isSpeculative = strategyMode === 'speculative';
   const bb = Math.max(0.01, snapshot.bigBlind);
   const hero = getHeroSeat(snapshot.seats);
   const heroPos: Position6Max = hero?.position ?? 'BTN';
@@ -257,6 +260,8 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
     const isSuited = snapshot.heroCards[0].suit === snapshot.heroCards[1].suit;
     const hiRank = Math.max(RANK_VALUE[snapshot.heroCards[0].rank], RANK_VALUE[snapshot.heroCards[1].rank]);
     const loRank = Math.min(RANK_VALUE[snapshot.heroCards[0].rank], RANK_VALUE[snapshot.heroCards[1].rank]);
+    const isConnected = hiRank - loRank <= 2 || (hiRank === 14 && loRank <= 5);
+    const isSpeculativeHand = isSuited || isConnected || (hiRank === loRank);
     const openRange = getOpenRangeSet(heroPos);
     const vsPos = aggressorPosition ?? 'CO';
     const threeBetRange = getThreeBetRangeSet(heroPos, vsPos);
@@ -271,6 +276,13 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         confidence = 'Alta';
         reasoning.push(`${combo} rientra nel range di apertura standard da ${heroPos}.`);
         reasoning.push(`Equity stimata ${equityPct}% contro i giocatori rimasti a parlare.`);
+      } else if (isSpeculative && isSpeculativeHand && (heroPos === 'CO' || heroPos === 'BTN' || heroPos === 'SB' || isSuited)) {
+        const openBB = heroPos === 'SB' ? 3.0 : 2.2;
+        sizingAmount = Math.min(heroStack, roundSize(openBB * bb));
+        action = 'RAISE';
+        sizingLabel = `${formatEur(sizingAmount)} (Speculativa)`;
+        confidence = 'Media';
+        reasoning.push(`Modalità Speculativa: apertura leggera con ${combo} da ${heroPos} per rubare i bui o giocare flop connessi.`);
       } else {
         action = toCall === 0 ? 'CHECK' : 'FOLD';
         sizingLabel = action === 'CHECK' ? 'Check (BB)' : 'Fold';
@@ -286,12 +298,19 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         sizingLabel = `${formatEur(sizingAmount)} (Iso-Raise)`;
         confidence = 'Alta';
         reasoning.push(`Presenza di ${limpers} limper: ${combo} ha valore per isolare preflop a ${formatEur(sizingAmount)}.`);
-      } else if (toCall <= bb * 1.1 && (isSuited || hiRank >= 10 || hiRank - loRank <= 2)) {
+      } else if (
+        (toCall <= bb * 1.1 && (isSuited || hiRank >= 10 || isConnected)) ||
+        (isSpeculative && toCall <= bb * 1.6)
+      ) {
         action = 'CALL';
         sizingAmount = toCall;
         sizingLabel = `Call ${formatEur(toCall)}`;
         confidence = 'Media';
-        reasoning.push(`Ottime pot odds (${potOddsPct}%) per vedere il flop a basso costo con ${combo}.`);
+        reasoning.push(
+          isSpeculative
+            ? `Modalità Speculativa: vedi il flop a basso costo (${potOddsPct}%) con ${combo} per implied odds.`
+            : `Ottime pot odds (${potOddsPct}%) per vedere il flop a basso costo con ${combo}.`,
+        );
       } else {
         action = toCall === 0 ? 'CHECK' : 'FOLD';
         sizingLabel = action === 'CHECK' ? 'Check' : 'Fold';
@@ -312,7 +331,8 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
       } else if (
         callOpenRange.has(combo) ||
         equityPct >= potOddsPct + 6 ||
-        (isSuited && toCall <= bb * 2.5 && (hiRank - loRank <= 3 || hiRank >= 11) && potOddsPct <= 38)
+        (isSuited && toCall <= bb * 2.5 && (hiRank - loRank <= 3 || hiRank >= 11) && potOddsPct <= 38) ||
+        (isSpeculative && isSpeculativeHand && toCall <= bb * 3.5 && potOddsPct <= 42)
       ) {
         action = 'CALL';
         sizingAmount = toCall;
@@ -410,11 +430,11 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         confidence = 'Media';
         reasoning.push(`Dopo il check avversario sul river, ${handDesc.description} ha equity sufficiente (${equityPct}%) per una thin value bet piccola.`);
       } else if (hasStrongDraw && street !== 'river') {
-        if (heroHasInitiative || (inPosition && streetActionCount === 0)) {
-          const betRatio = 0.5;
+        if (heroHasInitiative || isSpeculative || (inPosition && streetActionCount === 0)) {
+          const betRatio = isSpeculative ? 0.6 : 0.5;
           sizingAmount = Math.min(heroStack, Math.max(bb, roundSize(potTotal * betRatio)));
           action = 'BET';
-          sizingLabel = `50% Pot (${formatEur(sizingAmount)}) Semi-Bluff`;
+          sizingLabel = `${Math.round(betRatio * 100)}% Pot (${formatEur(sizingAmount)}) Semi-Bluff`;
           confidence = 'Media';
           reasoning.push(`Progetto forte (${draws?.labels.join(', ')} — ${draws?.outs} outs, ~${draws?.drawEquityApprox}%): ottimo semi-bluff con fold equity.`);
         } else {
@@ -423,12 +443,17 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
           confidence = 'Media';
           reasoning.push(`Progetto forte (${draws?.labels.join(', ')}) senza iniziativa: check per realizzare equity gratuitamente.`);
         }
-      } else if (heroHasInitiative && boardTexture?.connectedness === 'dry' && activeOpponents.length === 1 && street === 'flop') {
+      } else if (
+        (heroHasInitiative || (isSpeculative && inPosition)) &&
+        (boardTexture?.connectedness === 'dry' || isSpeculative) &&
+        activeOpponents.length <= (isSpeculative ? 2 : 1) &&
+        street === 'flop'
+      ) {
         sizingAmount = Math.min(heroStack, Math.max(bb, roundSize(potTotal * 0.33)));
         action = 'BET';
-        sizingLabel = `33% Pot (${formatEur(sizingAmount)}) C-Bet`;
+        sizingLabel = `33% Pot (${formatEur(sizingAmount)}) ${heroHasInitiative ? 'C-Bet' : 'Stab'}`;
         confidence = 'Media';
-        reasoning.push(`Board asciutto (${boardTexture.summary}) heads-up con iniziativa: C-Bet piccola ad alta frequenza.`);
+        reasoning.push(`Board favorevole (${boardTexture?.summary ?? 'flop'}) con pochi avversari: puntata piccola per fold equity.`);
       } else {
         action = 'CHECK';
         sizingLabel = 'Check';
@@ -476,12 +501,12 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         if (draws && draws.outs > 0) {
           reasoning.push(`Progetti attivi: ${draws.labels.join(', ')} (~${draws.outs} outs) con implied odds favorevoli.`);
         }
-      } else if (hasWeakDraw && street === 'flop' && inPosition && toCall <= potTotal * 0.4 && spr >= 4) {
+      } else if (hasWeakDraw && street !== 'river' && (isSpeculative || (inPosition && toCall <= potTotal * 0.4 && spr >= 4))) {
         action = 'CALL';
         sizingAmount = toCall;
         sizingLabel = `Call ${formatEur(toCall)} (Implied)`;
         confidence = 'Bassa';
-        reasoning.push(`Puntata contenuta rispetto allo stack effettivo (SPR ${spr}): call marginale per implied odds in posizione.`);
+        reasoning.push(`Puntata contenuta rispetto allo stack effettivo (SPR ${spr}): call per implied odds su progetto.`);
       } else {
         action = 'FOLD';
         sizingLabel = 'Fold';

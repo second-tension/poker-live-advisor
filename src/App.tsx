@@ -5,6 +5,7 @@ import {
   OpponentStats,
   PlayerActionEvent,
   RoiBox,
+  StrategyMode,
   Street,
   TableSnapshot,
 } from './types/poker';
@@ -33,6 +34,7 @@ export function App() {
   const [hasStream, setHasStream] = useState(false);
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(false);
   const [fourColorDeck, setFourColorDeck] = useState(false);
+  const [strategyMode, setStrategyMode] = useState<StrategyMode>('standard');
   const [pollIntervalMs] = useState(80);
   const [smallBlind, setSmallBlind] = useState(0.01);
   const [bigBlind, setBigBlind] = useState(0.02);
@@ -80,6 +82,23 @@ export function App() {
   roisRef.current = rois;
   const dealerSeatRef = useRef(dealerSeat);
   dealerSeatRef.current = dealerSeat;
+  const manualOverridesRef = useRef<{
+    hero: Record<number, Card | null>;
+    board: Record<number, Card | null>;
+    boardLenAtEdit: number;
+    heroSigAtEdit: string;
+  }>({ hero: {}, board: {}, boardLenAtEdit: 0, heroSigAtEdit: '' });
+
+  const clearManualOverrides = useCallback(() => {
+    manualOverridesRef.current = { hero: {}, board: {}, boardLenAtEdit: 0, heroSigAtEdit: '' };
+  }, []);
+
+  const handleStrategyChange = useCallback((nextMode: StrategyMode) => {
+    setStrategyMode(nextMode);
+    stateMachineRef.current.setStrategyMode(nextMode);
+    const st = stateMachineRef.current.getState();
+    if (st.advice) setAdvice(st.advice);
+  }, []);
 
   // Pre-warm OCR workers silently on mount so Play starts with zero cold-start penalty
   useEffect(() => {
@@ -263,9 +282,47 @@ export function App() {
       });
       if (scanResult) {
         setLastScanLatencyMs(scanResult.latencyMs);
-        ingestSnapshot(scanResult.snapshot);
-        const heroTxt = scanResult.snapshot.heroCards.map((c) => c.rank + c.suit).join(' ') || '-';
-        const boardTxt = scanResult.snapshot.boardCards.map((c) => c.rank + c.suit).join(' ') || '-';
+        const scannedSnap = scanResult.snapshot;
+        const ov = manualOverridesRef.current;
+        const hasOverrides = Object.keys(ov.hero).length > 0 || Object.keys(ov.board).length > 0;
+        let finalSnap = scannedSnap;
+
+        if (hasOverrides) {
+          const scannedBoardCleared = ov.boardLenAtEdit >= 3 && scannedSnap.boardCards.length === 0;
+          const scannedHeroCleared = ov.heroSigAtEdit !== '' && scannedSnap.heroCards.length === 0;
+          if (scannedBoardCleared || scannedHeroCleared) {
+            clearManualOverrides();
+          } else {
+            const mergedHero: (Card | null)[] = [
+              scannedSnap.heroCards[0] ?? null,
+              scannedSnap.heroCards[1] ?? null,
+            ];
+            for (const [k, v] of Object.entries(ov.hero)) {
+              const idx = Number(k);
+              if (idx === 0 || idx === 1) mergedHero[idx] = v;
+            }
+            const mergedBoard: (Card | null)[] = [
+              scannedSnap.boardCards[0] ?? null,
+              scannedSnap.boardCards[1] ?? null,
+              scannedSnap.boardCards[2] ?? null,
+              scannedSnap.boardCards[3] ?? null,
+              scannedSnap.boardCards[4] ?? null,
+            ];
+            for (const [k, v] of Object.entries(ov.board)) {
+              const idx = Number(k);
+              if (idx >= 0 && idx < 5) mergedBoard[idx] = v;
+            }
+            finalSnap = {
+              ...scannedSnap,
+              heroCards: mergedHero.filter((c): c is Card => Boolean(c)),
+              boardCards: mergedBoard.filter((c): c is Card => Boolean(c)),
+            };
+          }
+        }
+
+        ingestSnapshot(finalSnap);
+        const heroTxt = finalSnap.heroCards.map((c) => c.rank + c.suit).join(' ') || '-';
+        const boardTxt = finalSnap.boardCards.map((c) => c.rank + c.suit).join(' ') || '-';
         const actBar = scanResult.snapshot.actionBar;
         const barTxt = actBar
           ? actBar.hasTurn
@@ -372,12 +429,14 @@ export function App() {
     const nextBoard = [...snapshot.boardCards];
 
     if (cardPickerTarget.type === 'hero') {
+      manualOverridesRef.current.hero[cardPickerTarget.index] = newCard;
       if (newCard) {
         nextHero[cardPickerTarget.index] = newCard;
       } else {
         nextHero.splice(cardPickerTarget.index, 1);
       }
     } else {
+      manualOverridesRef.current.board[cardPickerTarget.index] = newCard;
       if (newCard) {
         nextBoard[cardPickerTarget.index] = newCard;
       } else {
@@ -385,11 +444,16 @@ export function App() {
       }
     }
 
+    const filteredHero = nextHero.filter((c): c is Card => Boolean(c));
+    const filteredBoard = nextBoard.filter((c): c is Card => Boolean(c));
+    manualOverridesRef.current.boardLenAtEdit = filteredBoard.length;
+    manualOverridesRef.current.heroSigAtEdit = filteredHero.map((c) => `${c.rank}${c.suit}`).join(',');
+
     const updated: TableSnapshot = {
       ...snapshot,
       timestamp: Date.now(),
-      heroCards: nextHero.filter((c): c is Card => Boolean(c)),
-      boardCards: nextBoard.filter((c): c is Card => Boolean(c)),
+      heroCards: filteredHero,
+      boardCards: filteredBoard,
       source: 'manual',
     };
     ingestSnapshot(updated);
@@ -397,6 +461,7 @@ export function App() {
 
   const handleResetSession = () => {
     stopRecording();
+    clearManualOverrides();
     stateMachineRef.current.resetSession();
     screenReaderRef.current.resetCache();
     setSnapshot(null);
@@ -485,6 +550,35 @@ export function App() {
                 />
                 <span>4 colori</span>
               </label>
+            </div>
+
+            {/* Strategy Mode Toggle: Standard vs Speculativa */}
+            <div
+              className="flex items-center bg-slate-900 border border-slate-800 rounded-xl p-0.5 text-xs"
+              title="Scegli la strategia di gioco: Standard (equilibrata) o Speculativa (più flop con mani suited/connesse e semi-bluff)"
+            >
+              <button
+                type="button"
+                onClick={() => handleStrategyChange('standard')}
+                className={`px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                  strategyMode === 'standard'
+                    ? 'bg-emerald-500 text-slate-950 shadow'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Standard
+              </button>
+              <button
+                type="button"
+                onClick={() => handleStrategyChange('speculative')}
+                className={`px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                  strategyMode === 'speculative'
+                    ? 'bg-amber-400 text-slate-950 shadow'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Speculativa
+              </button>
             </div>
 
             {!isRecording ? (

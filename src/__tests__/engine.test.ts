@@ -71,4 +71,42 @@ describe('HandStateMachine & Contextual Tracking', () => {
     expect(nextRes.handNumber).toBe(2);
     expect(nextRes.completedHands.length).toBe(1);
   });
+
+  it('supports switching between standard and speculative strategy modes', () => {
+    const machine = new HandStateMachine();
+    machine.setStrategyMode('speculative');
+    expect(machine.getStrategyMode()).toBe('speculative');
+
+    const resSpec = machine.processSnapshot({
+      timestamp: Date.now(),
+      handNumber: 1,
+      smallBlind: 0.01,
+      bigBlind: 0.02,
+      pot: 0.09,
+      heroCards: [parseCardString('3h')!, parseCardString('2h')!],
+      boardCards: [],
+      dealerSeat: 0,
+      seats: [
+        { seatIndex: 0, name: 'Hero', stack: 2.0, bet: 0.0, inHand: true, isHero: true, isDealer: true, isActiveTurn: true, hasActedThisStreet: false, position: 'BTN' },
+        { seatIndex: 1, name: 'Seat 2', stack: 2.0, bet: 0.01, inHand: true, isHero: false, isDealer: false, isActiveTurn: false, hasActedThisStreet: true, position: 'SB' },
+        { seatIndex: 2, name: 'Seat 3', stack: 2.0, bet: 0.02, inHand: true, isHero: false, isDealer: false, isActiveTurn: false, hasActedThisStreet: true, position: 'BB' },
+        { seatIndex: 3, name: 'Seat 4', stack: 2.0, bet: 0.06, inHand: true, isHero: false, isDealer: false, isActiveTurn: false, hasActedThisStreet: true, position: 'CO' },
+      ],
+      actionBar: {
+        hasTurn: true,
+        isBlack: false,
+        canFold: true,
+        canCheck: false,
+        callAmount: 0.06,
+        betAction: 'raise',
+        betAmount: 0.14,
+        labels: ['Fold', 'Call 0.06', 'Raise to 0.14'],
+      },
+      source: 'screen',
+    });
+    expect(resSpec.advice.action).toBe('CALL');
+
+    machine.setStrategyMode('standard');
+    expect(machine.getState().advice?.action).toBe('FOLD');
+  });
 });

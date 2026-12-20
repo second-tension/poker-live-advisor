@@ -35,6 +35,10 @@ export const PokerTableView: React.FC<PokerTableViewProps> = ({
 
   return (
     <div className="relative w-full h-[360px] rounded-[28px] bg-slate-900 border border-slate-800 p-4 overflow-hidden select-none">
+      {/* Hint for manual card correction */}
+      <div className="absolute top-2.5 right-3 z-30 text-[10px] text-slate-400 bg-slate-950/80 border border-slate-800 rounded-full px-2.5 py-0.5 pointer-events-none">
+        Clicca una carta per correggerla
+      </div>
       {/* Felt */}
       <div className="absolute inset-8 rounded-[140px] bg-gradient-to-b from-emerald-900/75 to-emerald-950/90 border-[6px] border-amber-950/80 shadow-[inset_0_0_50px_rgba(0,0,0,0.65)]" />
 
