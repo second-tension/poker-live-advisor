@@ -252,16 +252,18 @@ export function App() {
       let detectedHeroCards = 0;
 
       if (quickBounds.confidence >= 0.7) {
-        activeSeats = detectActiveSeats(canvas, quickBounds);
         const detDealer = detectDealerSeatOnTable(canvas, quickBounds);
         if (detDealer !== null && detDealer !== dealerSeatRef.current) {
           nextDealerSeat = detDealer;
           setDealerSeat(detDealer);
         }
+        // Only scan active opponent seats when Hero actually has cards on the table!
+        if ((latestScannedRef.current.heroLen ?? 0) > 0 || forceFullScan) {
+          activeSeats = detectActiveSeats(canvas, quickBounds);
+        }
       }
 
-      const heroJustMissing = (latestScannedRef.current.heroLen ?? 0) < 2;
-      if (forceFullScan || boundsShifted || (heroJustMissing && now - lastAutoAdaptAtRef.current > 450) || now - lastAutoAdaptAtRef.current > 2500) {
+      if (forceFullScan || boundsShifted || now - lastAutoAdaptAtRef.current > 2500) {
         const adapted = autoAdaptRoisToFrame(canvas, activeRois);
         activeBounds = adapted.bounds;
         detectedHeroCards = adapted.detectedHeroCards;
