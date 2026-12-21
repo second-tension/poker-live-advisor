@@ -132,9 +132,11 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
   // When PokerStars' bottom action bar is actively visible on Hero's turn, prefer its exact Check (0) or Call €X.XX amount!
   const actionBarToCall =
     snapshot.actionBar?.hasTurn
-      ? snapshot.actionBar.canCheck
-        ? 0
-        : snapshot.actionBar.callAmount
+      ? snapshot.actionBar.callAmount !== null
+        ? snapshot.actionBar.callAmount
+        : snapshot.actionBar.canCheck
+          ? 0
+          : null
       : null;
   // If an opponent flashed BET / RAISE / ALLIN on the current street, even before their exact bet chip amount is OCR'd,
   // treat `toCall` as at least 1 BB (or pot * 0.5 fallback if `maxCurrentBet === 0`) so Hero is NEVER wrongly told "CHECK (Free)" when facing a bet/raise!
@@ -265,8 +267,10 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
     const loRank = Math.min(RANK_VALUE[snapshot.heroCards[0].rank], RANK_VALUE[snapshot.heroCards[1].rank]);
     const isPocketPair = hiRank === loRank;
     const isConnected = hiRank - loRank <= 2 || (hiRank === 14 && loRank <= 5);
-    const isGappedSuited = isSuited && (hiRank - loRank <= 4 || hiRank >= 11); // Kxs, Qxs, Jxs, 84s, 74s, etc.
-    const isSpeculativeHand = isSuited || isConnected || isPocketPair || (hiRank >= 12 && loRank >= 8);
+    const isSuitedConnector = isSuited && (hiRank - loRank <= 2 || (hiRank === 14 && loRank <= 5));
+    const isPlayableSuited = isSuited && (hiRank >= 11 || isConnected || (hiRank - loRank <= 3 && loRank >= 5));
+    const isSpeculativeHand = isPocketPair || isPlayableSuited || (isConnected && loRank >= 6) || (hiRank >= 12 && loRank >= 9);
+    const isTrashOffsuit = !isSuited && !isPocketPair && hiRank <= 11 && loRank <= 7 && hiRank - loRank >= 3; // e.g. 92o, J4o, T3o, 83o
     const hasAceOrKingBlocker = hiRank >= 13;
     const openRange = getOpenRangeSet(heroPos);
     const vsPos = aggressorPosition ?? 'CO';
@@ -278,11 +282,16 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
       (a) => a.street === 'preflop' && a.seatIndex !== heroSeatIdx && a.seatIndex !== aggressorSeat && a.action === 'call',
     ).length;
 
+    // Deterministic per-hand variation factor (0..99) so preflop choices aren't 100% robotic every hand,
+    // while keeping strict surgical discipline against offsuit trash.
+    const handVariation = ((snapshot.handNumber * 37) + hiRank * 13 + loRank * 7) % 100;
+
     if (preflopContext === 'unopened') {
       if (openRange.has(combo)) {
-        // Pro sizing: slightly tighter 2.2x-2.5x at 40BB stack depth to preserve SPR & fold equity
-        const openBB = heroPos === 'SB' ? 2.8 : isShortStack ? 2.2 : 2.5;
-        sizingAmount = Math.min(heroStack, roundSize(openBB * bb));
+        // Vary open sizing slightly (2.2x / 2.5x / 2.7x) to look less mechanical
+        const baseOpen = heroPos === 'SB' ? 2.8 : isShortStack ? 2.2 : 2.5;
+        const variedOpen = isSpeculative && handVariation < 35 ? baseOpen + 0.3 : baseOpen;
+        sizingAmount = Math.min(heroStack, roundSize(variedOpen * bb));
         action = 'RAISE';
         sizingLabel = formatEur(sizingAmount);
         confidence = 'Alta';
@@ -290,31 +299,34 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         reasoning.push(`Equity stimata ${equityPct}% contro i giocatori rimasti a parlare (stack ~${Math.round(heroStackBB)} BB).`);
       } else if (
         isSpeculative &&
+        !isTrashOffsuit &&
         (heroPos === 'BTN' ||
           heroPos === 'SB' ||
-          (heroPos === 'CO' && (isSpeculativeHand || hasAceOrKingBlocker)) ||
-          ((heroPos === 'UTG' || heroPos === 'MP') && (isPocketPair || isGappedSuited || (isConnected && loRank >= 6))))
+          (heroPos === 'CO' && (isSpeculativeHand || (hasAceOrKingBlocker && loRank >= 7))) ||
+          ((heroPos === 'UTG' || heroPos === 'MP') && (isPocketPair || isSuitedConnector || (hiRank === 14 && isSuited))))
       ) {
-        const openBB = heroPos === 'SB' ? 2.8 : 2.2;
+        // Surgical speculative steal: tighter from UTG/MP (no weak offsuit trash), aggressive from CO/BTN/SB
+        const openBB = heroPos === 'SB' ? 2.8 : handVariation < 40 ? 2.4 : 2.1;
         sizingAmount = Math.min(heroStack, roundSize(openBB * bb));
         action = 'RAISE';
         sizingLabel = `${formatEur(sizingAmount)} (Steal / Speculativa)`;
         confidence = heroPos === 'BTN' || heroPos === 'SB' ? 'Alta' : 'Media';
-        reasoning.push(`Speculativa Pro: apertura ${openBB}x da ${heroPos} con ${combo} per rubare i bui e mettere pressione postflop.`);
+        reasoning.push(`Speculativa Chirurgica: apertura ${openBB}x da ${heroPos} con ${combo} (scarta spazzatura offsuit, forza solo mani giocabili).`);
       } else {
         action = toCall === 0 ? 'CHECK' : 'FOLD';
         sizingLabel = action === 'CHECK' ? 'Check (BB)' : 'Fold';
         confidence = 'Alta';
-        reasoning.push(`${combo} è fuori range di apertura anche in modalità Speculativa da ${heroPos}.`);
+        reasoning.push(`${combo} è troppo debole/scollegata da ${heroPos}: scarta preflop per non bruciare chip.`);
       }
     } else if (preflopContext === 'vs_limp') {
       const canIsoLight =
         isSpeculative &&
+        !isTrashOffsuit &&
         (inPosition || heroPos === 'SB' || heroPos === 'BB') &&
-        (isPocketPair || isGappedSuited || (hiRank >= 11 && loRank >= 8)) &&
+        (isPocketPair || isPlayableSuited || (hiRank >= 12 && loRank >= 9)) &&
         limpers <= 2;
       if (openRange.has(combo) || canIsoLight) {
-        const isoBB = (isShortStack ? 2.8 : 3.0) + limpers * 0.8;
+        const isoBB = (isShortStack ? 2.8 : 3.0) + limpers * 0.8 + (isSpeculative && handVariation < 30 ? 0.4 : 0);
         sizingAmount = Math.min(heroStack, roundSize(isoBB * bb));
         action = 'RAISE';
         sizingLabel = `${formatEur(sizingAmount)} (Iso-Raise)`;
@@ -322,11 +334,11 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         reasoning.push(
           openRange.has(combo)
             ? `Presenza di ${limpers} limper: ${combo} isola per valore a ${formatEur(sizingAmount)}.`
-            : `Speculativa Pro: Iso-Raise in posizione contro ${limpers} limper passivo/i per prendere il piatto al flop.`,
+            : `Speculativa Chirurgica: Iso-Raise con ${combo} contro ${limpers} limper per prendere iniziativa e variare il gioco.`,
         );
       } else if (
-        (toCall <= bb * 1.1 && (isSuited || hiRank >= 10 || isConnected)) ||
-        (isSpeculative && toCall <= bb * 1.6 && (isSpeculativeHand || equityPct >= potOddsPct))
+        (toCall <= bb * 1.1 && (isPlayableSuited || hiRank >= 11 || isSuitedConnector)) ||
+        (isSpeculative && !isTrashOffsuit && toCall <= bb * 1.5 && (isSpeculativeHand || isSuited))
       ) {
         action = 'CALL';
         sizingAmount = toCall;
@@ -334,25 +346,30 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         confidence = 'Media';
         reasoning.push(
           isSpeculative
-            ? `Speculativa Pro: limp-call economico (${potOddsPct}% pot odds) con ${combo} per giocare in multiway con alte implied odds.`
+            ? `Speculativa Chirurgica: limp-call economico (${potOddsPct}%) con ${combo} per implied odds reali.`
             : `Ottime pot odds (${potOddsPct}%) per vedere il flop a basso costo con ${combo}.`,
         );
       } else {
         action = toCall === 0 ? 'CHECK' : 'FOLD';
         sizingLabel = action === 'CHECK' ? 'Check' : 'Fold';
         confidence = 'Media';
+        reasoning.push(`Mano debole/offsuit (${combo}): meglio foldare invece di regalare anche 1 BB.`);
       }
     } else if (preflopContext === 'vs_open') {
-      // Pro Speculative: 3-Bet light with Ace/King blockers (A2s-A5s, K9s, QTs, JTs) vs LP open or Squeeze vs open+callers
+      // Surgical Speculative: 3-Bet light with Ace/King blockers or suited connectors vs LP open, plus mixed-frequency 3-bet on medium pairs/suited broadways so Hero doesn't look robotic!
       const isSqueezeSpot =
         isSpeculative &&
+        !isTrashOffsuit &&
         callersAfterOpen >= 1 &&
-        (isPocketPair || (isSuited && (loRank >= 5 || hiRank >= 11)) || (hasAceOrKingBlocker && isSuited));
+        (isPocketPair || (isSuited && (loRank >= 6 || hiRank >= 11)) || (hasAceOrKingBlocker && isSuited));
       const isLight3BetBlocker =
         isSpeculative &&
-        !oppIsLoose && // Don't 3-bet bluff Calling Stations/Maniacs; 3-bet bluff Nit/TAG/Unknown with fold equity
+        !oppIsLoose &&
         (vsPos === 'CO' || vsPos === 'BTN' || vsPos === 'SB') &&
-        ((hiRank === 14 && isSuited) || (hiRank === 13 && isSuited && loRank >= 8) || (isSuited && isConnected && loRank >= 6));
+        ((hiRank === 14 && isSuited && loRank <= 5) ||
+          (hiRank === 13 && isSuited && loRank >= 9) ||
+          (isSuitedConnector && loRank >= 6 && handVariation < 65) ||
+          (isPocketPair && hiRank >= 7 && handVariation < 45));
 
       if (threeBetRange.has(combo) || isSqueezeSpot || isLight3BetBlocker) {
         const ipMult = inPosition ? 2.9 : 3.6;
@@ -366,17 +383,18 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
           threeBetRange.has(combo)
             ? `${combo} è nel range di 3-bet ${inPosition ? 'in posizione' : 'fuori posizione'} contro open da ${vsPos}.`
             : isSqueezeSpot
-              ? `Speculativa Pro: Squeeze con ${combo} contro open + ${callersAfterOpen} caller per prendere il piatto dead-money preflop.`
-              : `Speculativa Pro: 3-Bet Light con blocker/giocabilità (${combo}) contro open largo da ${vsPos}.`,
+              ? `Speculativa Chirurgica: Squeeze con ${combo} contro open + ${callersAfterOpen} caller per prenderti subito il piatto.`
+              : `Speculativa Chirurgica: 3-Bet Light bilanciata con ${combo} contro open da ${vsPos} per non risultare leggibile.`,
         );
       } else if (
         callOpenRange.has(combo) ||
         equityPct >= potOddsPct + 6 ||
         (isSuited && toCall <= bb * 2.5 && (hiRank - loRank <= 3 || hiRank >= 11) && potOddsPct <= 38) ||
         (isSpeculative &&
-          toCall <= bb * (inPosition ? 3.5 : 2.6) &&
-          potOddsPct <= 42 &&
-          (isPocketPair || (isSuited && (isConnected || hiRank >= 10 || callersAfterOpen >= 1)) || (isConnected && inPosition)))
+          !isTrashOffsuit &&
+          toCall <= bb * (inPosition ? 3.2 : 2.3) &&
+          potOddsPct <= 40 &&
+          (isPocketPair || isSuitedConnector || (isPlayableSuited && inPosition)))
       ) {
         action = 'CALL';
         sizingAmount = toCall;
@@ -388,7 +406,7 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         action = toCall === 0 ? 'CHECK' : 'FOLD';
         sizingLabel = 'Fold';
         confidence = 'Alta';
-        reasoning.push(`Contro apertura da ${vsPos} (${formatEur(maxCurrentBet)}), ${combo} non ha né fold equity né implied odds sufficienti con stack ~${Math.round(effectiveStackBB)} BB.`);
+        reasoning.push(`Contro apertura da ${vsPos} (${formatEur(maxCurrentBet)}), ${combo} non merita il call: scarta le carte deboli e aspetta spot migliori.`);
       }
     } else {
       // vs_3bet or vs_4bet_plus

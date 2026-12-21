@@ -264,5 +264,37 @@ describe('Local Vision Reader Helpers', () => {
       opponentStats: new Map(),
     });
     expect(flushAdvice.action).not.toBe('FOLD');
+
+    // If red action bar shows Call €0.04 (even if canCheck flag were noisy), callAmount must take precedence over CHECK
+    const callOverCheckAdvice = generateOperationalAdvice({
+      snapshot: {
+        ...snapshot,
+        pot: 0.14,
+        heroCards: [
+          { rank: '9', suit: 'c' },
+          { rank: '4', suit: 'd' },
+        ],
+        boardCards: [
+          { rank: 'A', suit: 's' },
+          { rank: 'K', suit: 'h' },
+          { rank: '7', suit: 'c' },
+        ],
+        actionBar: {
+          hasTurn: true,
+          isBlack: false,
+          canFold: true,
+          canCheck: true,
+          callAmount: 0.04,
+          betAction: 'raise',
+          betAmount: 0.12,
+          labels: ['Fold', 'Call 0.04', 'Raise to 0.12'],
+        },
+      },
+      street: 'flop',
+      actions: [],
+      opponentStats: new Map(),
+    });
+    expect(callOverCheckAdvice.action).toBe('FOLD');
+    expect(callOverCheckAdvice.potOddsPct).toBeCloseTo((0.04 / (0.14 + 0.04)) * 100, 1);
   });
 });

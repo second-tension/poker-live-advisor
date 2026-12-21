@@ -1132,11 +1132,12 @@ export async function readPokerStarsActionBar(
         state.canFold = true;
         state.labels.push('Fold');
         resolved = true;
-      } else if (topAct === 'check') {
+      } else if (topAct === 'check' && !botNum) {
         state.canCheck = true;
-        state.labels.push(botNum ? `Check (${botNum.value})` : 'Check');
+        state.labels.push('Check');
         resolved = true;
-      } else if (topAct === 'call' && botNum) {
+      } else if ((topAct === 'call' || (topAct === 'check' && botNum)) && botNum) {
+        // A 2-line PokerStars button with a € amount on line 2 can NEVER be "Check": it is "Call €X.XX"
         state.callAmount = botNum.value;
         state.labels.push(`Call ${botNum.value}`);
         resolved = true;
@@ -1250,9 +1251,9 @@ export async function readPokerStarsActionBar(
       const validAmt = parsedAmt !== null && Number.isFinite(parsedAmt) && parsedAmt > 0 ? parsedAmt : null;
       if (lower.includes('fold')) {
         state.canFold = true;
-      } else if (lower.includes('check')) {
+      } else if (lower.includes('check') && validAmt === null) {
         state.canCheck = true;
-      } else if (lower.includes('call')) {
+      } else if (lower.includes('call') || (lower.includes('check') && validAmt !== null)) {
         if (validAmt !== null) state.callAmount = validAmt;
       } else if (lower.includes('all')) {
         state.betAction = 'allin';

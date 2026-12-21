@@ -139,9 +139,11 @@ export class ScreenTableReader {
 
     const potRoiForZone = rois.find((r) => r.category === 'pot');
     const actionBarZone = potRoiForZone ? getActionBarZone(potRoiForZone, options.tableBounds) : null;
+    // Lower diff threshold (0.0018) on the bottom red button bar so even a small text flip
+    // from "Check" -> "Call €0.04" or "Bet €0.04" -> "Raise to €0.12" on the red buttons ALWAYS triggers a re-read!
     const actionBarChanged =
       actionBarZone !== null &&
-      (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, actionBarZone) >= 0.004);
+      (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, actionBarZone) >= 0.0018);
 
     this.prevImageData = currImageData;
 
@@ -449,32 +451,42 @@ export class ScreenTableReader {
     // If PokerStars' bottom action bar explicitly says `Call €X.XX` OR `Check` (`toCall === 0`),
     // it is the GROUND TRUTH for `toCall`!
     // Clear any phantom/hallucinated opponent `seat_bet` (e.g. `Bet €8.00` read off a watermark/card edge) that exceeds `heroBet + toCall`!
-    if (actionBarInfo.hasTurn && actionBarInfo.toCall !== null) {
-      const heroBet = seats[0]?.bet ?? 0;
-      const maxAllowedBet = Number((heroBet + actionBarInfo.toCall).toFixed(2));
-      if (actionBarInfo.toCall === 0) {
-        for (const s of seats) {
-          if (!s.isHero && s.bet > heroBet + 0.001) {
-            s.bet = heroBet;
-          }
-        }
-      } else {
-        for (const s of seats) {
-          if (!s.isHero && s.bet > maxAllowedBet + 0.01) {
-            s.bet = maxAllowedBet;
-          }
-        }
-        const maxSeatBet = Math.max(...seats.map((s) => s.bet), 0);
-        if (maxSeatBet + 0.001 < maxAllowedBet) {
-          const targetOpp =
-            seats.find((s) => !s.isHero && s.inHand && (s.lastAction === 'raise' || s.lastAction === 'bet' || s.lastAction === 'allin')) ??
-            seats.find((s) => !s.isHero && s.inHand);
-          if (targetOpp) {
-            targetOpp.bet = maxAllowedBet;
-            if (!targetOpp.lastAction) {
-              targetOpp.lastAction = maxAllowedBet > options.bigBlind * 1.05 ? 'raise' : 'call';
+    if (actionBarInfo.hasTurn) {
+      // If PokerStars shows a "Raise to" button (meaning someone already bet!) and no "Check" button,
+      // never let a failed OCR on the middle "Call €X.XX" button fall back to toCall = 0 ("CHECK")!
+      if (actionBarInfo.toCall === null && !actionBarInfo.actionBar.canCheck && actionBarInfo.actionBar.betAction === 'raise') {
+        const fallbackCall = Math.max(options.bigBlind, Number(((this.cachedPot ?? options.bigBlind) * 0.5).toFixed(2)));
+        actionBarInfo.actionBar.callAmount = fallbackCall;
+        actionBarInfo.toCall = fallbackCall;
+        actionBarInfo.actionBar.labels.push(`Call ~€${fallbackCall.toFixed(2)}`);
+      }
+      if (actionBarInfo.toCall !== null) {
+        const heroBet = seats[0]?.bet ?? 0;
+        const maxAllowedBet = Number((heroBet + actionBarInfo.toCall).toFixed(2));
+        if (actionBarInfo.toCall === 0) {
+          for (const s of seats) {
+            if (!s.isHero && s.bet > heroBet + 0.001) {
+              s.bet = heroBet;
             }
-            targetOpp.hasActedThisStreet = true;
+          }
+        } else {
+          for (const s of seats) {
+            if (!s.isHero && s.bet > maxAllowedBet + 0.01) {
+              s.bet = maxAllowedBet;
+            }
+          }
+          const maxSeatBet = Math.max(...seats.map((s) => s.bet), 0);
+          if (maxSeatBet + 0.001 < maxAllowedBet) {
+            const targetOpp =
+              seats.find((s) => !s.isHero && s.inHand && (s.lastAction === 'raise' || s.lastAction === 'bet' || s.lastAction === 'allin')) ??
+              seats.find((s) => !s.isHero && s.inHand);
+            if (targetOpp) {
+              targetOpp.bet = maxAllowedBet;
+              if (!targetOpp.lastAction) {
+                targetOpp.lastAction = maxAllowedBet > options.bigBlind * 1.05 ? 'raise' : 'call';
+              }
+              targetOpp.hasActedThisStreet = true;
+            }
           }
         }
       }
