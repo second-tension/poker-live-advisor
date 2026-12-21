@@ -203,18 +203,34 @@ export class ScreenTableReader {
     }
     const cardRois = Array.from(cardRoiMap.values());
 
+    const dealerChanged =
+      this.lastDealerSeat !== null && this.lastDealerSeat !== options.dealerSeat;
+    this.lastDealerSeat = options.dealerSeat;
+
     const potShouldRead =
       Boolean(potRoi) &&
       (changedRois.some((r) => r.category === 'pot' || r.category === 'board_card' || r.category === 'seat_bet') ||
+        dealerChanged ||
         options.forceFullScan ||
         this.cachedPot === null);
 
     // Check if the hand or street changed (board cleared, dealer moved, or Turn/River appeared) -> clear stale bets and rescan all active seat_bet ROIs!
     const boardJustChanged = changedRois.some((r) => r.category === 'board_card');
-    const dealerChanged =
-      this.lastDealerSeat !== null && this.lastDealerSeat !== options.dealerSeat;
-    this.lastDealerSeat = options.dealerSeat;
-    if (boardJustChanged || dealerChanged) {
+    if (dealerChanged) {
+      this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
+      this.cachedBets = [0, 0, 0, 0, 0, 0];
+      this.cachedPot = null;
+      this.cachedHeroCards = [null, null];
+      this.cachedBoardCards = [null, null, null, null, null];
+      this.cachedCardDebugs.clear();
+      // Force re-reading newly dealt Hero cards & Pot right away on new hand!
+      for (const r of rois) {
+        if ((r.category === 'hero_card' || r.category === 'board_card') && hasCardFace(canvas, r)) {
+          cardRoiMap.set(r.id, r);
+        }
+      }
+      cardRois.splice(0, cardRois.length, ...Array.from(cardRoiMap.values()));
+    } else if (boardJustChanged) {
       this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
       for (let i = 0; i < 6; i++) {
         if (!seatRois.some((sr) => sr.category === 'seat_bet' && sr.seatIndex === i)) {
@@ -225,12 +241,17 @@ export class ScreenTableReader {
 
     const stackRois = seatRois.filter((r) => r.category === 'seat_stack');
     const unreadStacks = stackRois.filter((r) => r.seatIndex !== undefined && this.cachedStacks[r.seatIndex] === null);
-    // Limit stack OCR to max 2 changed/unread stacks per frame so Hero cards + ActionBar + Pot + Bets never wait on 6 stacks!
-    const orderedStacks = options.forceFullScan
-      ? stackRois.slice(0, 2)
-      : unreadStacks.length > 0
-        ? unreadStacks.slice(0, 2)
-        : stackRois.slice(0, 2);
+    // When Hero cards are not yet read OR Action Bar just became Hero's turn, prioritize Hero cards + ActionBar + Pot + Bets first
+    // and skip stack OCR for that instant frame so Hero gets an advice readout in <20ms!
+    const urgentHeroOrTurn =
+      cardRois.some((r) => r.category === 'hero_card') || actionBarChanged;
+    const orderedStacks = urgentHeroOrTurn
+      ? []
+      : options.forceFullScan
+        ? stackRois.slice(0, 2)
+        : unreadStacks.length > 0
+          ? unreadStacks.slice(0, 2)
+          : stackRois.slice(0, 2);
 
     const betRoiMap = new Map<string, RoiBox>();
     const baseBetRois =
@@ -301,7 +322,6 @@ export class ScreenTableReader {
     ]);
     this.cachedActionBar = actionBarInfo.actionBar;
 
-    // If Flop cleared (new hand), clear Turn, River, Pot, Bets, and flashed actions immediately
     const boardJustCleared =
       this.cachedBoardCards[0] === null &&
       this.cachedBoardCards[1] === null &&

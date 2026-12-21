@@ -229,13 +229,20 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
     aggressorSeat !== null && aggressorSeat !== heroSeatIdx,
     [...snapshot.heroCards, ...snapshot.boardCards],
   );
-  const iterations = street === 'preflop' ? 350 : 500;
+  // Deterministic seed based on Hero cards + Board + Street + Active Opponents so equity NEVER jitters randomly between scans!
+  let seed = 2166136261;
+  for (const c of [...snapshot.heroCards, ...snapshot.boardCards]) {
+    seed = Math.imul(seed ^ (RANK_VALUE[c.rank] * 7 + c.suit.charCodeAt(0)), 16777619);
+  }
+  seed = Math.imul(seed ^ (activeOpponents.length * 31 + estVpip), 16777619);
+  const iterations = street === 'preflop' ? 400 : 550;
   const equityPct = estimateEquityMonteCarlo(
     snapshot.heroCards,
     snapshot.boardCards,
     oppCombos,
     Math.max(1, activeOpponents.length),
     iterations,
+    seed >>> 0,
   );
 
   // EV estimate for Call when facing a bet
