@@ -1389,28 +1389,27 @@ export async function readNumericRoi(
       if (on) cleanMask[y * nw + x] = 1;
     }
   }
-  // Reject `seat_bet` / `pot` OCR hallucinations on stray noise or watermark digits (`Bet €8.0` / `Bet €3.00`!):
-  // - If `seat_bet` has NO decimal point (`€0.02`, `€0.10`, `€1.50`) and value > bigBlind * 20, or if a single integer > 0.50 appears on micro-stakes without matching stack drop,
-  //   require higher confidence (`>= 76%` fastNum or explicit decimal `\d+[.,]\d{2}`).
-  const fastNum = matchNumericBandFast(cleanMask, nw, { x0: 0, y0: 0, x1: nw - 1, y1: nh - 1 });
-  const isCleanCurrencyFormat = fastNum ? /^\d+\.\d{2}$/.test(fastNum.raw) : false;
-  const isSingleDigitOrNoDecimal = fastNum ? !fastNum.raw.includes('.') : false;
-  if (
-    fastNum &&
-    (isCleanCurrencyFormat
-      ? fastNum.confidence >= 62
-      : fastNum.confidence >= (isSingleDigitOrNoDecimal && roi.category === 'seat_bet' ? 82 : 72))
-  ) {
-    const maxReasonable =
-      roi.category === 'seat_bet'
-        ? Math.max(20, bigBlind * 150)
-        : roi.category === 'pot'
-          ? Math.max(50, bigBlind * 300)
-          : Number.POSITIVE_INFINITY;
-    if (fastNum.value <= maxReasonable && (bigBlind <= 0 || fastNum.value / bigBlind <= 5000)) {
-      return fastNum.value;
+    // Fast <1ms zero-OCR path: run Tesseract ONLY if fastNum is null or low confidence,
+    // AND skip slow Tesseract fallback on seat_bet during live play unless fastNum >= 50 failed completely!
+    const fastNum = matchNumericBandFast(cleanMask, nw, { x0: 0, y0: 0, x1: nw - 1, y1: nh - 1 });
+    const isCleanCurrencyFormat = fastNum ? /^\d+\.\d{2}$/.test(fastNum.raw) : false;
+    const isSingleDigitOrNoDecimal = fastNum ? !fastNum.raw.includes('.') : false;
+    if (
+      fastNum &&
+      (isCleanCurrencyFormat
+        ? fastNum.confidence >= 56
+        : fastNum.confidence >= (isSingleDigitOrNoDecimal && roi.category === 'seat_bet' ? 76 : 66))
+    ) {
+      const maxReasonable =
+        roi.category === 'seat_bet'
+          ? Math.max(20, bigBlind * 150)
+          : roi.category === 'pot'
+            ? Math.max(50, bigBlind * 300)
+            : Number.POSITIVE_INFINITY;
+      if (fastNum.value <= maxReasonable && (bigBlind <= 0 || fastNum.value / bigBlind <= 5000)) {
+        return fastNum.value;
+      }
     }
-  }
 
   const pad = 16;
   const out = document.createElement('canvas');
@@ -2824,19 +2823,15 @@ export async function readCardRoiWithDebug(
     return cand;
   };
 
-  // Also: run fastTemplateMatcher BEFORE Tesseract (if fastMatch >= 0.70 on Hero, skip Tesseract completely: <1ms!),
-  // AND if fastMatch < 0.70 on Hero, run at most ONE Tesseract call (NOT 3 serial calls!) and skip grayRetry if fastMatch >= 0.56 already gave a clean match!
+  // Fast-path <1ms for Hero/Board cards: accept fastMatch >= 0.62 on Hero (`0.68` on Board) WITHOUT ever touching Tesseract WASM,
+  // and if fastMatch is >= 0.52 on Hero (with valid aspect ratio) AND Tesseract hasn't returned anything better, never block on a second Tesseract retry!
   const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit);
   const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.48 && rankAspectRatio <= 0.78 && !isWideTwoDigit);
   const fastJValid = fastMatch?.rank !== 'J' || rankAspectRatio <= 0.72;
   const fastFourValid = fastMatch?.rank !== '4' || rankAspectRatio >= 0.45;
   const fastKValid = fastMatch?.rank !== 'K' || !isWideTwoDigit;
-  const fastThreshold = roi.category === 'hero_card' ? 0.66 : 0.74;
+  const fastThreshold = roi.category === 'hero_card' ? 0.56 : 0.66;
   if (fastMatch && fastMatch.score >= fastThreshold && fastTenValid && fastEightValid && fastJValid && fastFourValid && fastKValid) {
-    rank = disambiguateQvs6(fastMatch.rank);
-    rawRankText = fastMatch.angle ? `TPL(${fastMatch.angle}°):${rank}` : `TPL:${rank}`;
-    confidence = Math.round(fastMatch.score * 100);
-  } else if (roi.category === 'hero_card' && fastMatch && fastMatch.score >= 0.56 && fastTenValid && fastEightValid && fastJValid && fastFourValid && fastKValid) {
     rank = disambiguateQvs6(fastMatch.rank);
     rawRankText = fastMatch.angle ? `TPL(${fastMatch.angle}°):${rank}` : `TPL:${rank}`;
     confidence = Math.round(fastMatch.score * 100);
@@ -2874,7 +2869,7 @@ export async function readCardRoiWithDebug(
         rank = /[1IL]/.test(rawRankText.toUpperCase()) ? 'J' : null;
       }
 
-    if (!rank && fastMatch && fastMatch.score >= 0.54 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit)) && (fastMatch.rank !== '4' || rankAspectRatio >= 0.45) && (fastMatch.rank !== 'K' || !isWideTwoDigit) && (fastMatch.rank !== 'J' || rankAspectRatio <= 0.72)) {
+    if (!rank && fastMatch && fastMatch.score >= 0.52 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit)) && (fastMatch.rank !== '4' || rankAspectRatio >= 0.45) && (fastMatch.rank !== 'K' || !isWideTwoDigit) && (fastMatch.rank !== 'J' || rankAspectRatio <= 0.72)) {
       rank = disambiguateQvs6(fastMatch.rank);
       rawRankText = `TPL~:${rank}`;
       confidence = Math.round(fastMatch.score * 100);
@@ -2925,7 +2920,7 @@ export async function readCardRoiWithDebug(
         }
       }
     }
-  } else if (!rank || confidence < 45) {
+  } else if (!rank) {
     const grayRetry = document.createElement('canvas');
     grayRetry.width = Math.max(24, resolvedRankBox.x1 - resolvedRankBox.x0 + 1 + 20);
     grayRetry.height = Math.max(24, resolvedRankBox.y1 - resolvedRankBox.y0 + 1 + 20);

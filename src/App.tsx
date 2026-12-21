@@ -12,7 +12,7 @@ import {
 import { HandStateMachine } from './engine/handStateMachine';
 import { DEFAULT_6MAX_ROIS } from './vision/roiPresets';
 import { autoAdaptRoisToFrame, detectActiveSeats, detectDealerSeatOnTable, detectTableBounds, TableBounds } from './vision/autoLayoutDetector';
-import { warmupOcrWorkers } from './vision/localReader';
+import { hasCardFace, warmupOcrWorkers } from './vision/localReader';
 import { ScreenTableReader } from './vision/screenReader';
 import { PokerTableView } from './components/PokerTableView';
 import { AdvicePanel } from './components/AdvicePanel';
@@ -88,7 +88,7 @@ export function App() {
   roisRef.current = rois;
   const handNumberRef = useRef(handNumber);
   handNumberRef.current = handNumber;
-  const pollIntervalMs = 100;
+  const pollIntervalMs = 80;
   const dealerSeatRef = useRef(dealerSeat);
   dealerSeatRef.current = dealerSeat;
   const dealerCandidateRef = useRef<{ seat: number | null; streak: number }>({ seat: null, streak: 0 });
@@ -159,8 +159,11 @@ export function App() {
     const cardsSig = `${nextSnap.heroCards.map((c) => c.rank + c.suit).join(',')}|${nextSnap.boardCards.map((c) => c.rank + c.suit).join(',')}`;
     const prevHold = stableAdviceHoldRef.current;
     const nextAction = result.advice.action;
+    // When Hero's turn just arrived (`nextSnap.actionBar?.hasTurn` or `immediateAdvice`), update advice immediately without 2-frame lag!
+    const isHeroTurnNow = Boolean(nextSnap.actionBar?.hasTurn);
     if (
       immediateAdvice ||
+      isHeroTurnNow ||
       nextSnap.source !== 'screen' ||
       nextSnap.heroCards.length < 2 ||
       prevHold.sig !== cardsSig ||
@@ -318,7 +321,16 @@ export function App() {
         }
       };
 
-      if (quickBounds.confidence >= 0.7) {
+      const h0RoiPre = activeRois.find((r) => r.id === 'hero_1');
+      const h1RoiPre = activeRois.find((r) => r.id === 'hero_2');
+      const heroFaceVisibleNow =
+        (h0RoiPre ? hasCardFace(canvas, h0RoiPre) : false) ||
+        (h1RoiPre ? hasCardFace(canvas, h1RoiPre) : false);
+
+      if (!heroFaceVisibleNow && !forceFullScan) {
+        // Hero has NO cards on table right now -> skip detectDealerSeatOnTable, detectActiveSeats, and periodic autoAdaptRoisToFrame!
+        activeSeatAbsentStreakRef.current = [0, 0, 0, 0, 0, 0];
+      } else if (quickBounds.confidence >= 0.7) {
         confirmDealerCandidate(detectDealerSeatOnTable(canvas, quickBounds));
         // Only scan active opponent seats when Hero actually has cards on the table!
         if ((latestScannedRef.current.heroLen ?? 0) > 0 || forceFullScan) {
@@ -338,7 +350,15 @@ export function App() {
         }
       }
 
-      if (forceFullScan || boundsShifted || now - lastAutoAdaptAtRef.current > 2500) {
+      const heroJustDealtOnScreen = heroFaceVisibleNow && (latestScannedRef.current.heroLen ?? 0) === 0;
+      const heroNotYetRead = (latestScannedRef.current.heroLen ?? 0) < 2;
+      if (
+        forceFullScan ||
+        boundsShifted ||
+        heroJustDealtOnScreen ||
+        (heroFaceVisibleNow && heroNotYetRead && now - lastAutoAdaptAtRef.current > 700) ||
+        (heroFaceVisibleNow && now - lastAutoAdaptAtRef.current > 4500)
+      ) {
         const adapted = autoAdaptRoisToFrame(canvas, activeRois);
         activeBounds = adapted.bounds;
         detectedHeroCards = adapted.detectedHeroCards;
@@ -369,9 +389,15 @@ export function App() {
                 (nr.category === 'hero_card' && Math.abs(nr.w - prevR.w) > 0.012)
               );
             });
-            activeRois = adapted.rois;
-            saveRois(adapted.rois);
-            if (boundsShifted || heroOrBoardMoved) {
+            // Never overwrite ALREADY-READ hero_card ROIs mid-hand unless table bounds actually shifted!
+            const nextRois = !heroNotYetRead && !boundsShifted
+              ? adapted.rois.map((nr, idx) =>
+                  nr.category === 'hero_card' && activeRois[idx] ? activeRois[idx] : nr,
+                )
+              : adapted.rois;
+            activeRois = nextRois;
+            saveRois(nextRois);
+            if (boundsShifted || (heroNotYetRead && heroOrBoardMoved && !heroJustDealtOnScreen)) {
               forceDueToAdapt = true;
             }
           }

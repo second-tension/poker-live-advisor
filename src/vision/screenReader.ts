@@ -93,6 +93,82 @@ export class ScreenTableReader {
     if (!ctx || canvas.width === 0 || canvas.height === 0) return null;
 
     const currImageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+    // Priority 0 (Hero-only Gate — runs BEFORE scanning 15+ ROIs/action-badges/action-bar!):
+    // When Hero has NO visible hole cards (`!hasCardFace` on hero_1 and hero_2) and we are in live mode (`!options.forceFullScan`),
+    // DO NOT waste CPU computing diffs on board/pot/stacks/bets/badges or running any table OCR!
+    const h0RoiGate = rois.find((r) => r.id === 'hero_1');
+    const h1RoiGate = rois.find((r) => r.id === 'hero_2');
+    const heroCardPresent =
+      (h0RoiGate ? hasCardFace(canvas, h0RoiGate) : false) ||
+      (h1RoiGate ? hasCardFace(canvas, h1RoiGate) : false);
+    if (!heroCardPresent && !options.forceFullScan) {
+      const hadAnything =
+        this.cachedHeroCards[0] !== null ||
+        this.cachedHeroCards[1] !== null ||
+        this.cachedBoardCards.some((c) => c !== null) ||
+        this.cachedPot !== null ||
+        this.cachedActionBar.hasTurn;
+      this.prevImageData = currImageData;
+      this.cachedHeroCards = [null, null];
+      this.cachedBoardCards = [null, null, null, null, null];
+      this.cachedPot = null;
+      this.cachedBets = [0, 0, 0, 0, 0, 0];
+      this.betNullStreak = [0, 0, 0, 0, 0, 0];
+      this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
+      this.cachedActionBar = {
+        hasTurn: false,
+        isBlack: true,
+        canFold: false,
+        canCheck: false,
+        callAmount: null,
+        betAction: null,
+        betAmount: null,
+        labels: [],
+      };
+      this.cachedCardDebugs.clear();
+      this.lastDealerSeat = options.dealerSeat;
+
+      if (hadAnything) {
+        const defaultStack = Number((options.bigBlind * 100).toFixed(2));
+        const emptySeats: SeatState[] = [];
+        for (let i = 0; i < 6; i++) {
+          const offset = (i - options.dealerSeat + 6) % 6;
+          emptySeats.push({
+            seatIndex: i,
+            name: i === 0 ? 'Hero' : `Seat ${i + 1}`,
+            stack: this.cachedStacks[i] ?? defaultStack,
+            bet: 0,
+            inHand: i === 0 ? false : this.cachedInHand[i],
+            isHero: i === 0,
+            isDealer: i === options.dealerSeat,
+            isActiveTurn: false,
+            hasActedThisStreet: false,
+            position: POSITIONS_6MAX[offset],
+          });
+        }
+        return {
+          snapshot: {
+            timestamp: Date.now(),
+            handNumber: options.handNumber,
+            smallBlind: options.smallBlind,
+            bigBlind: options.bigBlind,
+            pot: Number((options.smallBlind + options.bigBlind).toFixed(2)),
+            heroCards: [],
+            boardCards: [],
+            dealerSeat: options.dealerSeat,
+            seats: emptySeats,
+            actionBar: this.cachedActionBar,
+            source: 'screen',
+          },
+          cardDebugs: [],
+          changedRegions: [],
+          latencyMs: Math.round(performance.now() - start),
+        };
+      }
+      return null;
+    }
+
     const threshold = options.diffThreshold ?? 0.022;
     const changedRois: RoiBox[] = [];
     const roiDiffs = new Map<string, number>();
@@ -179,84 +255,6 @@ export class ScreenTableReader {
       this.cachedInHand = [...options.activeSeats];
     }
 
-    // Priority 0 (Hero-only Gate):
-    // When Hero has NO visible hole cards (`!hasCardFace` on hero_1 and hero_2 AND both cachedHeroCards are null)
-    // and we are in live stream mode (`!options.forceFullScan`), DO NOT waste CPU/OCR reading board, pot, stacks, bets, or badges!
-    // Reset stale hand caches cleanly and return immediately (<1ms) until Hero cards appear!
-    // Also: check BEFORE early-return diff check? No, diff check already ran — wait: if Hero cards ARE missing, skip even changedActionBadges/changedRois!
-    const h0RoiGate = rois.find((r) => r.id === 'hero_1');
-    const h1RoiGate = rois.find((r) => r.id === 'hero_2');
-    const heroCardPresent =
-      (h0RoiGate ? hasCardFace(canvas, h0RoiGate) : false) ||
-      (h1RoiGate ? hasCardFace(canvas, h1RoiGate) : false);
-    if (!heroCardPresent && !options.forceFullScan) {
-      const hadAnything =
-        this.cachedHeroCards[0] !== null ||
-        this.cachedHeroCards[1] !== null ||
-        this.cachedBoardCards.some((c) => c !== null) ||
-        this.cachedPot !== null ||
-        this.cachedActionBar.hasTurn;
-      this.cachedHeroCards = [null, null];
-      this.cachedBoardCards = [null, null, null, null, null];
-      this.cachedPot = null;
-      this.cachedBets = [0, 0, 0, 0, 0, 0];
-      this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
-      this.cachedActionBar = {
-        hasTurn: false,
-        isBlack: true,
-        canFold: false,
-        canCheck: false,
-        callAmount: null,
-        betAction: null,
-        betAmount: null,
-        labels: [],
-      };
-      this.cachedCardDebugs.clear();
-
-      // Only update lastDealerSeat when dealer really moved (not while Hero holds 2 cards), and reset lastDealerSeat update inside Hero-only gate too
-      const dealerChangedWhileEmpty = this.lastDealerSeat !== null && this.lastDealerSeat !== options.dealerSeat;
-      this.lastDealerSeat = options.dealerSeat;
-      void dealerChangedWhileEmpty;
-      if (hadAnything || clearedCardRois.length > 0) {
-        const defaultStack = Number((options.bigBlind * 100).toFixed(2));
-        const emptySeats: SeatState[] = [];
-        for (let i = 0; i < 6; i++) {
-          const offset = (i - options.dealerSeat + 6) % 6;
-          emptySeats.push({
-            seatIndex: i,
-            name: i === 0 ? 'Hero' : `Seat ${i + 1}`,
-            stack: this.cachedStacks[i] ?? defaultStack,
-            bet: 0,
-            inHand: i === 0 ? false : this.cachedInHand[i],
-            isHero: i === 0,
-            isDealer: i === options.dealerSeat,
-            isActiveTurn: false,
-            hasActedThisStreet: false,
-            position: POSITIONS_6MAX[offset],
-          });
-        }
-        return {
-          snapshot: {
-            timestamp: Date.now(),
-            handNumber: options.handNumber,
-            smallBlind: options.smallBlind,
-            bigBlind: options.bigBlind,
-            pot: Number((options.smallBlind + options.bigBlind).toFixed(2)),
-            heroCards: [],
-            boardCards: [],
-            dealerSeat: options.dealerSeat,
-            seats: emptySeats,
-            actionBar: this.cachedActionBar,
-            source: 'screen',
-          },
-          cardDebugs: [],
-          changedRegions: [],
-          latencyMs: Math.round(performance.now() - start),
-        };
-      }
-      return null;
-    }
-
     // Priority 1: Clear vanished cards immediately (<0.5ms), and ONLY OCR cards whose pixels changed or were not yet read!
     for (const r of clearedCardRois) {
       this.cachedCardDebugs.set(r.id, {
@@ -288,7 +286,10 @@ export class ScreenTableReader {
     for (const r of cardAndPotRois) {
       if (r.category !== 'pot') cardRoiMap.set(r.id, r);
     }
-    // Also check any unread card slot that currently has a visible card face (e.g. newly dealt Turn/River or Hero cards)
+    // If Hero cards JUST became visible for the first time (`cachedHeroCards` both null while `heroCardPresent` is true),
+    // immediately align `hero_1`/`hero_2` ROIs inside `autoAdaptRoisToFrame` if the saved ROIs don't cleanly hit both card faces!
+    // (handled in App.tsx via `heroFaceVisibleNow && heroNotYetRead`)
+    // Also: NEVER keep stale `cachedHeroCards` if `hero_1` or `hero_2` ROI is misaligned — let unread card slots always be queued!
     for (const r of rois) {
       if (r.category === 'hero_card' && r.cardIndex !== undefined && this.cachedHeroCards[r.cardIndex] === null) {
         if (hasCardFace(canvas, r)) cardRoiMap.set(r.id, r);
@@ -353,18 +354,24 @@ export class ScreenTableReader {
     const unreadStacks = stackRois.filter((r) => r.seatIndex !== undefined && this.cachedStacks[r.seatIndex] === null);
     // Note: on fast screens/streams, when `hero_1`/`hero_2` are actively being read (`heroMissingAndVisible`),
     // skip slow Pot/Bet/Stack/Badge Tesseract work on THAT single frame so Hero cards finish immediately!
+    // IMPORTANT: On `board_card`, NEVER skip `board` cards if `board_1`..`board_3` are visible!
+    // And NEVER defer `pot` / `seat_bet` if Hero cards are ALREADY read (so turn/river/bet advice is instant!)
+    // Only defer slow numeric/badge OCR on the ONE frame where Hero cards are actively unread (`heroMissingAndVisible`).
+    // EVEN BETTER: when `boardRoisToRead.length > 0` (flop/turn/river just dealt!), skip `orderedStacks` and `runSlowBadges` on THAT frame too
+    // so new Board cards + Advice update in <10ms!
+    const boardRoisToRead = cardRois.filter((r) => r.category === 'board_card');
     const heroRoisToRead = cardRois.filter((r) => r.category === 'hero_card');
     const heroMissingAndVisible = heroRoisToRead.length > 0;
-    const urgentHeroOrTurn = heroMissingAndVisible || actionBarChanged;
-    const orderedStacks = urgentHeroOrTurn
+    const urgentCardsOrTurn = heroMissingAndVisible || boardRoisToRead.length > 0 || actionBarChanged;
+    const orderedStacks = urgentCardsOrTurn
       ? []
       : options.forceFullScan
         ? stackRois.slice(0, 2)
         : unreadStacks.length > 0
           ? unreadStacks.slice(0, 2)
-          : stackRois.slice(0, 2);
+          : stackRois.slice(0, 1);
     const runPotRead = Boolean(potRoi) && potShouldRead && (!heroMissingAndVisible || Boolean(options.forceFullScan));
-    const runSlowBadges = heroMissingAndVisible && !options.forceFullScan ? [] : changedActionBadges.slice(0, 4);
+    const runSlowBadges = (heroMissingAndVisible || boardRoisToRead.length > 0) && !options.forceFullScan ? [] : changedActionBadges.slice(0, 3);
     const betRoiMap = new Map<string, RoiBox>();
     const baseBetRois =
       boardJustChanged || dealerChanged
@@ -381,7 +388,12 @@ export class ScreenTableReader {
       }
     }
     const betRois = Array.from(betRoiMap.values());
-    const runBetRois = heroMissingAndVisible && !options.forceFullScan ? [] : betRois;
+    // When Hero cards are unread OR Hero's action bar just appeared (`actionBarToCall` is read directly from the Action Bar!),
+    // skip slow opponent `seat_bet` OCR on THAT turn frame so the operational advice displays IMMEDIATELY!
+    const runBetRois =
+      (heroMissingAndVisible || (actionBarChanged && boardRoisToRead.length === 0)) && !options.forceFullScan
+        ? []
+        : betRois;
 
     // Run cards, action bar, opponent badges, pot, dirty bets, and stacks in a single parallel batch!
     const [, actionBarInfo, badgeResults, potReadVal, betResults, stackResults] = await Promise.all([
@@ -524,7 +536,9 @@ export class ScreenTableReader {
       }
     }
 
-    // In Texas Hold'em Hero ALWAYS has either 2 hole cards or 0 hole cards (folded/mucking).
+      // Hero card slot validation: if one Hero card is read (`cachedHeroCards[i] !== null`) and the other slot is STILL null
+      // while `hasCardFace` is true (`h0Visible`/`h1Visible`), DO NOT drop the read card, and allow immediate retry on the unread slot!
+      // On the other hand, NEVER run `forceFullScan` unnecessarily just because board ROIs stayed the same.
     // Clear both Hero slots ONLY when the empty slot genuinely has NO visible card (`!hasCard`).
     // If `hasCard` IS true (e.g. Ace behind + 9 in front, and 9 failed 1 frame of rank OCR), keep the already-read Ace visible
     // and let the next frame finish reading the 9 rather than throwing away the Ace!
