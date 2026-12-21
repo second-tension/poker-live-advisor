@@ -14,15 +14,15 @@ const TIER_1_PREMIUM = new Set(['AA', 'KK', 'QQ', 'JJ', 'AKs', 'AKo']);
 const TIER_2_STRONG = new Set(['TT', '99', 'AQs', 'AJs', 'KQs', 'AQo']);
 const TIER_3_PLAYABLE_EP = new Set(['88', '77', 'ATs', 'KJs', 'QJs', 'JTs', 'AJo', 'KQo']);
 const TIER_4_MP = new Set([
-  '66', '55', 'A9s', 'A8s', 'A5s', 'A4s', 'KTs', 'QTs', 'T9s', '98s', 'KJo', 'QJo', 'ATo',
+  '66', '55', 'A9s', 'A8s', 'A7s', 'A5s', 'A4s', 'A3s', 'KTs', 'QTs', 'J9s', 'T9s', '98s', 'KJo', 'QJo', 'ATo',
 ]);
 const TIER_5_CO = new Set([
-  '44', '33', '22', 'A7s', 'A6s', 'A3s', 'A2s', 'K9s', 'Q9s', 'J9s', '87s', '76s', '65s',
-  'KTo', 'QTo', 'JTo', 'A9o',
+  '44', '33', '22', 'A6s', 'A2s', 'K9s', 'K8s', 'Q9s', 'Q8s', 'J8s', '87s', '76s', '65s', '54s',
+  'KTo', 'QTo', 'JTo', 'A9o', 'A8o',
 ]);
 const TIER_6_BTN_SB = new Set([
-  'K8s', 'K7s', 'K6s', 'K5s', 'Q8s', 'J8s', 'T8s', '97s', '86s', '75s', '64s', '54s',
-  'A8o', 'A7o', 'A5o', 'K9o', 'Q9o', 'J9o', 'T9o',
+  'K7s', 'K6s', 'K5s', 'K4s', 'K3s', 'Q7s', 'Q6s', 'J7s', 'T8s', 'T7s', '97s', '86s', '75s', '64s', '53s',
+  'A7o', 'A6o', 'A5o', 'A4o', 'K9o', 'K8o', 'Q9o', 'J9o', 'T9o', '98o',
 ]);
 
 export function getOpenRangeSet(pos: Position6Max): Set<string> {
