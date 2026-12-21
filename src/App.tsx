@@ -548,13 +548,23 @@ export function App() {
     setStatusMessage('Sessione azzerata.');
   };
 
-  const usedCards: Card[] = snapshot ? [...snapshot.heroCards, ...snapshot.boardCards] : [];
   const currentEditingCard: Card | null =
-    cardPickerTarget && snapshot
+    cardPickerTarget
       ? cardPickerTarget.type === 'hero'
-        ? snapshot.heroCards[cardPickerTarget.index] ?? null
-        : snapshot.boardCards[cardPickerTarget.index] ?? null
+        ? manualOverridesRef.current.hero[cardPickerTarget.index] ??
+          snapshot?.heroCards[cardPickerTarget.index] ??
+          null
+        : manualOverridesRef.current.board[cardPickerTarget.index] ??
+          snapshot?.boardCards[cardPickerTarget.index] ??
+          null
       : null;
+
+  const usedCards: Card[] = snapshot
+    ? [
+        ...snapshot.heroCards.filter((_, i) => !(cardPickerTarget?.type === 'hero' && i === cardPickerTarget.index)),
+        ...snapshot.boardCards.filter((_, i) => !(cardPickerTarget?.type === 'board' && i === cardPickerTarget.index)),
+      ]
+    : [];
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">

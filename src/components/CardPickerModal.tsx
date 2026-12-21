@@ -11,6 +11,13 @@ interface CardPickerModalProps {
   onClose: () => void;
 }
 
+const SUIT_LABEL_IT: Record<Suit, string> = {
+  s: 'Picche',
+  h: 'Cuori',
+  d: 'Quadri',
+  c: 'Fiori',
+};
+
 export const CardPickerModal: React.FC<CardPickerModalProps> = ({
   title,
   currentCard,
@@ -19,54 +26,91 @@ export const CardPickerModal: React.FC<CardPickerModalProps> = ({
   onClose,
 }) => {
   const [selectedSuit, setSelectedSuit] = useState<Suit>(currentCard?.suit ?? 's');
+  const [selectedRank, setSelectedRank] = useState<Rank | null>(currentCard?.rank ?? null);
   const usedKeys = new Set(usedCards.map((c) => `${c.rank}${c.suit}`));
 
+  const commitCard = (rank: Rank, suit: Suit) => {
+    const key = `${rank}${suit}`;
+    const isCurrent = currentCard?.rank === rank && currentCard?.suit === suit;
+    if (usedKeys.has(key) && !isCurrent) return;
+    onSelect({ rank, suit });
+    onClose();
+  };
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 shadow-2xl">
-        <div className="flex items-center justify-between mb-4">
+    <div
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-5 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between mb-3">
           <h3 className="font-semibold text-slate-100">{title}</h3>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
+        <p className="text-[11px] text-slate-400 mb-2">
+          1) Scegli il seme{selectedRank ? ` (o clicca "Conferma" per cambiare solo il seme di ${selectedRank === 'T' ? '10' : selectedRank})` : ''}:
+        </p>
+
         <div className="grid grid-cols-4 gap-2 mb-4">
-          {SUITS.map((suit) => {
-            const active = selectedSuit === suit;
-            const suitColor =
-              suit === 'h'
-                ? 'text-rose-400'
-                : suit === 'd'
-                  ? 'text-sky-400'
-                  : suit === 'c'
-                    ? 'text-emerald-400'
-                    : 'text-slate-200';
-            return (
-              <button
-                key={suit}
-                type="button"
-                onClick={() => setSelectedSuit(suit)}
-                className={`py-2.5 rounded-xl border font-bold text-xl transition ${
-                  active
-                    ? 'bg-slate-800 border-emerald-500 shadow-inner'
-                    : 'bg-slate-950/60 border-slate-800 hover:border-slate-600'
-                } ${suitColor}`}
-              >
-                {SUIT_SYMBOL[suit]}
-              </button>
-            );
-          })}
+      {SUITS.map((suit) => {
+        const active = selectedSuit === suit;
+        const suitColor =
+          suit === 'h'
+            ? 'text-rose-400'
+            : suit === 'd'
+              ? 'text-sky-400'
+              : suit === 'c'
+                ? 'text-emerald-400'
+                : 'text-slate-100';
+        return (
+          <button
+            key={suit}
+            type="button"
+            onClick={() => setSelectedSuit(suit)}
+            className={`py-2 px-1 rounded-xl border font-bold transition flex flex-col items-center justify-center cursor-pointer ${
+              active
+                ? 'bg-slate-800 border-emerald-400 ring-2 ring-emerald-500/40 shadow-inner'
+                : 'bg-slate-950/60 border-slate-800 hover:border-slate-500'
+            } ${suitColor}`}
+          >
+            <span className="text-2xl leading-none">{SUIT_SYMBOL[suit]}</span>
+            <span className="text-[10px] font-medium mt-1 text-slate-300">{SUIT_LABEL_IT[suit]}</span>
+          </button>
+        );
+      })}
         </div>
+
+        {selectedRank && (
+          <button
+            type="button"
+            disabled={
+              usedKeys.has(`${selectedRank}${selectedSuit}`) &&
+              !(currentCard?.rank === selectedRank && currentCard?.suit === selectedSuit)
+            }
+            onClick={() => commitCard(selectedRank, selectedSuit)}
+            className="w-full mb-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white font-bold text-sm transition cursor-pointer"
+          >
+            Conferma {selectedRank === 'T' ? '10' : selectedRank} {SUIT_SYMBOL[selectedSuit]} ({SUIT_LABEL_IT[selectedSuit]})
+          </button>
+        )}
+
+        <p className="text-[11px] text-slate-400 mb-2">2) Oppure scegli il valore:</p>
 
         <div className="grid grid-cols-5 gap-2 mb-4">
           {[...RANKS].reverse().map((rank: Rank) => {
             const key = `${rank}${selectedSuit}`;
             const isCurrent = currentCard?.rank === rank && currentCard?.suit === selectedSuit;
+            const isSelectedRank = selectedRank === rank;
             const isUsed = usedKeys.has(key) && !isCurrent;
             return (
               <button
@@ -74,15 +118,17 @@ export const CardPickerModal: React.FC<CardPickerModalProps> = ({
                 type="button"
                 disabled={isUsed}
                 onClick={() => {
-                  onSelect({ rank, suit: selectedSuit });
-                  onClose();
+                  setSelectedRank(rank);
+                  commitCard(rank, selectedSuit);
                 }}
-                className={`py-2.5 rounded-lg font-bold text-sm border transition ${
+                className={`py-2.5 rounded-lg font-bold text-sm border transition cursor-pointer ${
                   isCurrent
                     ? 'bg-emerald-600 text-white border-emerald-400'
-                    : isUsed
-                      ? 'bg-slate-950 text-slate-600 border-slate-900 cursor-not-allowed'
-                      : 'bg-slate-800 text-slate-100 border-slate-700 hover:border-emerald-500'
+                    : isSelectedRank
+                      ? 'bg-slate-700 text-white border-emerald-400'
+                      : isUsed
+                        ? 'bg-slate-950 text-slate-600 border-slate-900 cursor-not-allowed'
+                        : 'bg-slate-800 text-slate-100 border-slate-700 hover:border-emerald-500'
                 }`}
               >
                 {rank === 'T' ? '10' : rank}
@@ -98,14 +144,14 @@ export const CardPickerModal: React.FC<CardPickerModalProps> = ({
               onSelect(null);
               onClose();
             }}
-            className="text-xs px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-rose-950 hover:text-rose-300 transition"
+            className="text-xs px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-rose-950 hover:text-rose-300 transition cursor-pointer"
           >
             Rimuovi carta
           </button>
           <button
             type="button"
             onClick={onClose}
-            className="text-xs px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 transition"
+            className="text-xs px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 transition cursor-pointer"
           >
             Annulla
           </button>
