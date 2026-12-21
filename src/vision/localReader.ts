@@ -2836,6 +2836,10 @@ export async function readCardRoiWithDebug(
     rank = disambiguateQvs6(fastMatch.rank);
     rawRankText = fastMatch.angle ? `TPL(${fastMatch.angle}°):${rank}` : `TPL:${rank}`;
     confidence = Math.round(fastMatch.score * 100);
+  } else if (roi.category === 'hero_card' && fastMatch && fastMatch.score >= 0.56 && fastTenValid && fastEightValid && fastJValid && fastFourValid && fastKValid) {
+    rank = disambiguateQvs6(fastMatch.rank);
+    rawRankText = fastMatch.angle ? `TPL(${fastMatch.angle}°):${rank}` : `TPL:${rank}`;
+    confidence = Math.round(fastMatch.score * 100);
   } else {
     const data = await recognizeRankSafe(paddedRankCanvas);
     rawRankText = data.text;

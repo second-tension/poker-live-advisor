@@ -36,7 +36,6 @@ export function App() {
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(false);
   const [fourColorDeck, setFourColorDeck] = useState(false);
   const [strategyMode, setStrategyMode] = useState<StrategyMode>('standard');
-  const [pollIntervalMs] = useState(50);
   const [smallBlind, setSmallBlind] = useState(0.01);
   const [bigBlind, setBigBlind] = useState(0.02);
   const [dealerSeat, setDealerSeat] = useState(0);
@@ -81,6 +80,9 @@ export function App() {
   const lastTableBoundsRef = useRef<TableBounds | null>(null);
   const roisRef = useRef<RoiBox[]>(rois);
   roisRef.current = rois;
+  const handNumberRef = useRef(handNumber);
+  handNumberRef.current = handNumber;
+  const pollIntervalMs = 100;
   const dealerSeatRef = useRef(dealerSeat);
   dealerSeatRef.current = dealerSeat;
   const cardPickerOpenRef = useRef(false);
@@ -258,7 +260,8 @@ export function App() {
         }
       }
 
-      if (forceFullScan || boundsShifted || now - lastAutoAdaptAtRef.current > 2500) {
+      const heroJustMissing = (latestScannedRef.current.heroLen ?? 0) < 2;
+      if (forceFullScan || boundsShifted || (heroJustMissing && now - lastAutoAdaptAtRef.current > 450) || now - lastAutoAdaptAtRef.current > 2500) {
         const adapted = autoAdaptRoisToFrame(canvas, activeRois);
         activeBounds = adapted.bounds;
         detectedHeroCards = adapted.detectedHeroCards;
@@ -272,7 +275,7 @@ export function App() {
           const movedSignificantly = adapted.rois.some((nr, idx) => {
             const prevR = activeRois[idx];
             if (!prevR) return true;
-            const threshold = nr.category === 'seat_stack' || nr.category === 'seat_bet' ? 0.030 : 0.008;
+            const threshold = nr.category === 'seat_stack' || nr.category === 'seat_bet' ? 0.030 : 0.012;
             return (
               Math.abs(nr.x - prevR.x) > threshold ||
               Math.abs(nr.y - prevR.y) > threshold ||
@@ -285,9 +288,9 @@ export function App() {
               const prevR = activeRois[idx];
               return (
                 !prevR ||
-                Math.abs(nr.x - prevR.x) > 0.008 ||
-                Math.abs(nr.y - prevR.y) > 0.008 ||
-                (nr.category === 'hero_card' && Math.abs(nr.w - prevR.w) > 0.008)
+                Math.abs(nr.x - prevR.x) > 0.012 ||
+                Math.abs(nr.y - prevR.y) > 0.012 ||
+                (nr.category === 'hero_card' && Math.abs(nr.w - prevR.w) > 0.012)
               );
             });
             activeRois = adapted.rois;
@@ -302,7 +305,7 @@ export function App() {
       const scanResult = await screenReaderRef.current.scanFrame(canvas, activeRois, {
         smallBlind,
         bigBlind,
-        handNumber: Math.max(1, handNumber),
+        handNumber: Math.max(1, handNumberRef.current),
         dealerSeat: nextDealerSeat,
         fourColorDeck,
         activeSeats,
@@ -393,7 +396,7 @@ export function App() {
         );
       }
     },
-    [saveRois, smallBlind, bigBlind, handNumber, fourColorDeck, ingestSnapshot],
+    [saveRois, smallBlind, bigBlind, fourColorDeck, ingestSnapshot],
   );
 
   const runScreenScan = useCallback(

@@ -93,16 +93,27 @@ export class ScreenTableReader {
     const currImageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
     const threshold = options.diffThreshold ?? 0.022;
     const changedRois: RoiBox[] = [];
+    const roiDiffs = new Map<string, number>();
 
-    // Sensitive 0.6% threshold for hero_card & seat_bet so even small card animation settle or bet pill changes trigger immediately!
+    // Sensitive 0.6% threshold for unread hero_card & seat_bet; 4.5% threshold for ALREADY-read hero_card so video compression jitter never triggers unnecessary re-OCR!
     for (const roi of rois) {
+      const heroAlreadyRead =
+        roi.category === 'hero_card' &&
+        roi.cardIndex !== undefined &&
+        this.cachedHeroCards[roi.cardIndex] !== null;
       const roiThreshold =
-        roi.category === 'hero_card' || roi.category === 'seat_bet'
-          ? 0.006
-          : roi.category === 'pot'
-            ? 0.010
-            : threshold;
-      if (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, roi) >= roiThreshold) {
+        roi.category === 'hero_card'
+          ? heroAlreadyRead
+            ? 0.045
+            : 0.006
+          : roi.category === 'seat_bet'
+            ? 0.006
+            : roi.category === 'pot'
+              ? 0.010
+              : threshold;
+      const diff = computeRegionDiff(this.prevImageData, currImageData, roi);
+      roiDiffs.set(roi.id, diff);
+      if (options.forceFullScan || diff >= roiThreshold) {
         changedRois.push(roi);
       }
     }
@@ -227,7 +238,6 @@ export class ScreenTableReader {
       this.cachedHeroCards = [null, null];
       this.cachedBoardCards = [null, null, null, null, null];
       this.cachedCardDebugs.clear();
-      // Force re-reading newly dealt Hero cards & Pot right away on new hand!
       for (const r of rois) {
         if ((r.category === 'hero_card' || r.category === 'board_card') && hasCardFace(canvas, r)) {
           cardRoiMap.set(r.id, r);
@@ -243,8 +253,20 @@ export class ScreenTableReader {
       }
     }
 
+    for (let i = cardRois.length - 1; i >= 0; i--) {
+      const r = cardRois[i];
+      if (r.category === 'hero_card' && r.cardIndex !== undefined && this.cachedHeroCards[r.cardIndex] !== null && !options.forceFullScan && !dealerChanged) {
+        const diff = roiDiffs.get(r.id) ?? 0;
+        if (diff < 0.045) {
+          cardRois.splice(i, 1);
+        }
+      }
+    }
+
     const stackRois = seatRois.filter((r) => r.category === 'seat_stack');
     const unreadStacks = stackRois.filter((r) => r.seatIndex !== undefined && this.cachedStacks[r.seatIndex] === null);
+    // Note: on fast screens/streams, when `hero_1`/`hero_2` are actively being read (`heroMissingAndVisible`),
+    // skip slow Pot/Bet/Stack/Badge Tesseract work on THAT single frame so Hero cards finish immediately!
     const heroRoisToRead = cardRois.filter((r) => r.category === 'hero_card');
     const heroMissingAndVisible = heroRoisToRead.length > 0;
     const urgentHeroOrTurn = heroMissingAndVisible || actionBarChanged;
@@ -255,7 +277,8 @@ export class ScreenTableReader {
         : unreadStacks.length > 0
           ? unreadStacks.slice(0, 2)
           : stackRois.slice(0, 2);
-
+    const runPotRead = Boolean(potRoi) && potShouldRead && (!heroMissingAndVisible || Boolean(options.forceFullScan));
+    const runSlowBadges = heroMissingAndVisible && !options.forceFullScan ? [] : changedActionBadges.slice(0, 4);
     const betRoiMap = new Map<string, RoiBox>();
     const baseBetRois =
       boardJustChanged || dealerChanged
@@ -272,6 +295,7 @@ export class ScreenTableReader {
       }
     }
     const betRois = Array.from(betRoiMap.values());
+    const runBetRois = heroMissingAndVisible && !options.forceFullScan ? [] : betRois;
 
     // Run cards, action bar, opponent badges, pot, dirty bets, and stacks in a single parallel batch!
     const [, actionBarInfo, badgeResults, potReadVal, betResults, stackResults] = await Promise.all([
@@ -304,14 +328,14 @@ export class ScreenTableReader {
             actionBar: this.cachedActionBar,
           }),
       Promise.all(
-        changedActionBadges.slice(0, 4).map(async (badge) => ({
+        runSlowBadges.map(async (badge) => ({
           seatIndex: badge.seatIndex,
           act: await readSeatActionBadge(canvas, badge.zone),
         })),
       ),
-      potRoi && potShouldRead ? readNumericRoi(canvas, potRoi, options.bigBlind) : Promise.resolve(null),
+      runPotRead && potRoi ? readNumericRoi(canvas, potRoi, options.bigBlind) : Promise.resolve(null),
       Promise.all(
-        betRois.map(async (roi) => ({
+        runBetRois.map(async (roi) => ({
           seatIndex: roi.seatIndex,
           val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, roi, options.bigBlind) : null,
         })),
