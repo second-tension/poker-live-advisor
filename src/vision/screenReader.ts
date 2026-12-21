@@ -37,6 +37,7 @@ export class ScreenTableReader {
   ];
   private cachedCardDebugs = new Map<string, CardReadDebug>();
   private lastDealerSeat: number | null = null;
+  private betNullStreak: number[] = [0, 0, 0, 0, 0, 0];
   private cachedActionBar: HeroActionBarState = {
     hasTurn: false,
     isBlack: true,
@@ -59,6 +60,7 @@ export class ScreenTableReader {
     this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
     this.cachedCardDebugs.clear();
     this.lastDealerSeat = null;
+    this.betNullStreak = [0, 0, 0, 0, 0, 0];
     this.cachedActionBar = {
       hasTurn: false,
       isBlack: true,
@@ -211,9 +213,11 @@ export class ScreenTableReader {
       };
       this.cachedCardDebugs.clear();
 
-      const dealerMovedOnly = this.lastDealerSeat !== null && this.lastDealerSeat !== options.dealerSeat;
+      // Only update lastDealerSeat when dealer really moved (not while Hero holds 2 cards), and reset lastDealerSeat update inside Hero-only gate too
+      const dealerChangedWhileEmpty = this.lastDealerSeat !== null && this.lastDealerSeat !== options.dealerSeat;
       this.lastDealerSeat = options.dealerSeat;
-      if (hadAnything || clearedCardRois.length > 0 || dealerMovedOnly || activeSeatChanged) {
+      void dealerChangedWhileEmpty;
+      if (hadAnything || clearedCardRois.length > 0) {
         const defaultStack = Number((options.bigBlind * 100).toFixed(2));
         const emptySeats: SeatState[] = [];
         for (let i = 0; i < 6; i++) {
@@ -294,9 +298,15 @@ export class ScreenTableReader {
     }
     const cardRois = Array.from(cardRoiMap.values());
 
-    const dealerChanged =
-      this.lastDealerSeat !== null && this.lastDealerSeat !== options.dealerSeat;
-    this.lastDealerSeat = options.dealerSeat;
+      // Keep `lastDealerSeat` aligned ONLY when not mid-hand with 2 hole cards (or when dealer genuinely changed between hands)
+      const heroInHand = this.cachedHeroCards[0] !== null && this.cachedHeroCards[1] !== null;
+      const dealerChanged =
+        this.lastDealerSeat !== null &&
+        this.lastDealerSeat !== options.dealerSeat &&
+        !heroInHand;
+      if (!heroInHand || this.lastDealerSeat === null) {
+        this.lastDealerSeat = options.dealerSeat;
+      }
 
     const potShouldRead =
       Boolean(potRoi) &&
@@ -423,7 +433,24 @@ export class ScreenTableReader {
         })),
       ),
     ]);
-    this.cachedActionBar = actionBarInfo.actionBar;
+    // Protect cachedActionBar from single-frame OCR miss when red turn buttons are still on screen
+    const nextBar = actionBarInfo.actionBar;
+    if (
+      nextBar.hasTurn &&
+      this.cachedActionBar.hasTurn &&
+      !nextBar.canCheck &&
+      nextBar.callAmount === null &&
+      (this.cachedActionBar.canCheck || this.cachedActionBar.callAmount !== null) &&
+      !options.forceFullScan
+    ) {
+      this.cachedActionBar = {
+        ...nextBar,
+        canCheck: this.cachedActionBar.canCheck,
+        callAmount: this.cachedActionBar.callAmount,
+      };
+    } else {
+      this.cachedActionBar = nextBar;
+    }
 
     const boardJustCleared =
       this.cachedBoardCards[0] === null &&
@@ -437,6 +464,7 @@ export class ScreenTableReader {
     if (boardJustCleared) {
       this.cachedActions = [undefined, undefined, undefined, undefined, undefined, undefined];
       this.cachedBets = [0, 0, 0, 0, 0, 0];
+      this.betNullStreak = [0, 0, 0, 0, 0, 0];
       this.cachedPot = null;
     }
 
@@ -454,7 +482,18 @@ export class ScreenTableReader {
 
     for (const r of betResults) {
       if (r.seatIndex !== undefined) {
-        this.cachedBets[r.seatIndex] = r.val ?? 0;
+        if (r.val !== null) {
+          this.cachedBets[r.seatIndex] = r.val;
+          this.betNullStreak[r.seatIndex] = 0;
+        } else if (options.forceFullScan || boardJustChanged || dealerChanged) {
+          this.cachedBets[r.seatIndex] = 0;
+          this.betNullStreak[r.seatIndex] = 0;
+        } else {
+          this.betNullStreak[r.seatIndex] += 1;
+          if (this.betNullStreak[r.seatIndex] >= 3) {
+            this.cachedBets[r.seatIndex] = 0;
+          }
+        }
       }
     }
     for (const r of stackResults) {

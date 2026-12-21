@@ -632,7 +632,8 @@ export function detectDealerSeatOnTable(
     const x1 = Math.min(dw - 1, Math.ceil((z.x + z.w) * dw));
     const y1 = Math.min(dh - 1, Math.ceil((z.y + z.h) * dh));
 
-    // PokerStars dealer puck is a compact white+red disc (`redHits >= 1 && whiteHits >= 2`), rejecting huge bright areas (cards/avatars)
+    // PokerStars dealer puck is a compact red+white disc (`redHits >= 2 && whiteHits >= 2`),
+    // EXCLUDING opponent thinking/turn glow bars (yellow/orange highlight or avatar edges) and card backs!
     let redHits = 0;
     let whiteHits = 0;
     let sumRedX = 0;
@@ -645,25 +646,26 @@ export function detectDealerSeatOnTable(
         const r = data[i];
         const g = data[i + 1];
         const b = data[i + 2];
-        if (r > g + 35 && r > b + 35 && r >= 120) {
+        // Pure crimson/red D-button rim (not orange/yellow turn timer glow where g >= 110!)
+        if (r >= 135 && r > g + 55 && r > b + 55 && g < 105) {
           redHits++;
           sumRedX += x;
           sumRedY += y;
-        } else if (r > 190 && g > 190 && b > 190) {
+        } else if (r > 205 && g > 205 && b > 205) {
           whiteHits++;
           sumWhiteX += x;
           sumWhiteY += y;
         }
       }
     }
-    if (redHits >= 1 && redHits <= 18 && whiteHits >= 2 && whiteHits <= 28) {
-      // Ensure white and red centroids are close together (a single Dealer puck, not red card back + white bet text far apart)
+    if (redHits >= 2 && redHits <= 18 && whiteHits >= 2 && whiteHits <= 24) {
+      // Ensure white and red centroids are close together AND tightly clustered (not spread across card backs + turn border)
       const rCx = sumRedX / redHits;
       const rCy = sumRedY / redHits;
       const wCx = sumWhiteX / whiteHits;
       const wCy = sumWhiteY / whiteHits;
       const dist = Math.hypot(rCx - wCx, rCy - wCy);
-      if (dist <= 4.5) {
+      if (dist <= 3.5) {
         const score = redHits * 3 + whiteHits - dist * 2;
         if (score > bestScore) {
           bestScore = score;

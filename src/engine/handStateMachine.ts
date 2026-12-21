@@ -128,7 +128,13 @@ export class HandStateMachine {
 
     const prevHeroKey = prev.heroCards.map(cardKey).sort().join(',');
     const nextHeroKey = next.heroCards.map(cardKey).sort().join(',');
-    if (prevHeroKey && nextHeroKey && prevHeroKey !== nextHeroKey) return true;
+    // Only treat Hero cards changing as a new hand when ALL Hero cards are genuinely replaced AND we are preflop (board empty),
+    // OR if board length jumped back to 0, preventing a single-card OCR correction mid-hand from resetting the hand counter!
+    if (prevHeroKey && nextHeroKey && prevHeroKey !== nextHeroKey && next.boardCards.length === 0) {
+      const prevSet = new Set(prev.heroCards.map(cardKey));
+      const sharedCount = next.heroCards.filter((c) => prevSet.has(cardKey(c))).length;
+      if (sharedCount === 0) return true;
+    }
     // New hand also begins if Hero previously had 0 cards (folded / hand ended) and 2 new hole cards are now dealt
     if (prev.heroCards.length === 0 && next.heroCards.length === 2 && this.heroFoldedCurrentHand) return true;
     // Or if pot dropped sharply preflop with 2 Hero cards dealt
@@ -147,8 +153,25 @@ export class HandStateMachine {
     opponentStats: OpponentStats[];
     completedHands: HandRecord[];
   } {
-    const newHand = this.isNewHand(this.prevSnapshot, snapshot);
-    const nextStreet = this.detectStreet(snapshot.boardCards.length);
+    let normalizedSnapshot = snapshot;
+    if (
+      this.prevSnapshot &&
+      snapshot.dealerSeat !== this.prevSnapshot.dealerSeat &&
+      snapshot.heroCards.length >= 2 &&
+      this.prevSnapshot.heroCards.length >= 2 &&
+      snapshot.handNumber === this.prevSnapshot.handNumber &&
+      !(this.prevSnapshot.boardCards.length >= 3 && snapshot.boardCards.length === 0)
+    ) {
+      // Dealer puck never moves mid-hand while Hero still holds the exact same 2 hole cards (unless a brand new hand just dealt identical hole cards after a postflop board cleared)!
+      const prevHero = this.prevSnapshot.heroCards.map(cardKey).sort().join(',');
+      const nextHero = snapshot.heroCards.map(cardKey).sort().join(',');
+      if (prevHero === nextHero) {
+        normalizedSnapshot = { ...snapshot, dealerSeat: this.prevSnapshot.dealerSeat };
+      }
+    }
+    const newHand = this.isNewHand(this.prevSnapshot, normalizedSnapshot);
+    const nextStreet = this.detectStreet(normalizedSnapshot.boardCards.length);
+    snapshot = normalizedSnapshot;
 
     // Detect if Hero just folded (Hero previously had 2 hole cards, now has 0 hole cards -> hand finished for Hero)
     if (!newHand && this.prevSnapshot && this.prevSnapshot.heroCards.length === 2 && snapshot.heroCards.length === 0) {
@@ -181,10 +204,16 @@ export class HandStateMachine {
         }
       }
 
-      this.currentHandNumber =
-        snapshot.handNumber > this.currentHandNumber
-          ? snapshot.handNumber
-          : this.currentHandNumber + 1;
+      // Only advance handNumber if this hand actually involves cards OR dealer moved after an active/folded hand (never count idle empty-table flickers!)
+      const wasActiveOrHasCards =
+        snapshot.heroCards.length > 0 ||
+        (this.prevSnapshot !== null && (this.prevSnapshot.heroCards.length > 0 || this.currentActions.length > 0));
+      if (!this.prevSnapshot || wasActiveOrHasCards || snapshot.dealerSeat !== this.prevSnapshot.dealerSeat) {
+        this.currentHandNumber =
+          snapshot.handNumber > this.currentHandNumber
+            ? snapshot.handNumber
+            : this.currentHandNumber + 1;
+      }
       this.currentStreet = nextStreet;
       this.currentActions = [];
       this.currentHandStartedAt = snapshot.timestamp;
@@ -255,22 +284,32 @@ export class HandStateMachine {
           if (seat.lastAction === 'allin' && prevSeat.lastAction !== 'allin') {
             this.pushAction(snapshot, seat, 'allin', Math.max(seat.bet, prevSeat.stack));
           } else if (betDelta > 0.001) {
-            let action: ActionType = 'call';
-            if (seat.stack <= 0.001 || seat.lastAction === 'allin') {
-              action = 'allin';
-            } else if (seat.lastAction === 'raise' || seat.lastAction === 'bet' || seat.lastAction === 'call') {
-              action = seat.lastAction;
-            } else if (seat.bet > prevMaxBet + 0.001) {
-              const anyPriorRaiseThisStreet = this.currentActions.some(
-                (a) =>
-                  a.street === nextStreet &&
-                  (a.action === 'bet' || a.action === 'raise' || a.action === 'allin'),
-              );
-              action = anyPriorRaiseThisStreet ? 'raise' : nextStreet === 'preflop' ? 'raise' : 'bet';
-            } else if (Math.abs(seat.bet - prevMaxBet) <= bb * 0.05) {
-              action = 'call';
+            // Avoid recording duplicate aggressive actions if a seat already has an identical or higher bet/raise logged on this street
+            const alreadyLoggedSameOrHigher = this.currentActions.some(
+              (a) =>
+                a.street === nextStreet &&
+                a.seatIndex === seat.seatIndex &&
+                (a.action === 'bet' || a.action === 'raise' || a.action === 'call' || a.action === 'allin') &&
+                Math.abs(a.amount - seat.bet) <= 0.005,
+            );
+            if (!alreadyLoggedSameOrHigher) {
+              let action: ActionType = 'call';
+              if (seat.stack <= 0.001 || seat.lastAction === 'allin') {
+                action = 'allin';
+              } else if (seat.lastAction === 'raise' || seat.lastAction === 'bet' || seat.lastAction === 'call') {
+                action = seat.lastAction;
+              } else if (seat.bet > prevMaxBet + 0.001) {
+                const anyPriorRaiseThisStreet = this.currentActions.some(
+                  (a) =>
+                    a.street === nextStreet &&
+                    (a.action === 'bet' || a.action === 'raise' || a.action === 'allin'),
+                );
+                action = anyPriorRaiseThisStreet ? 'raise' : nextStreet === 'preflop' ? 'raise' : 'bet';
+              } else if (Math.abs(seat.bet - prevMaxBet) <= bb * 0.05) {
+                action = 'call';
+              }
+              this.pushAction(snapshot, seat, action, seat.bet);
             }
-            this.pushAction(snapshot, seat, action, seat.bet);
           } else if (
             seat.lastAction &&
             seat.lastAction !== prevSeat.lastAction &&

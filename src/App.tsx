@@ -52,6 +52,12 @@ export function App() {
 
   const [snapshot, setSnapshot] = useState<TableSnapshot | null>(null);
   const [advice, setAdvice] = useState<OperationalAdvice | null>(null);
+  const stableAdviceHoldRef = useRef<{ sig: string; publishedAction: OperationalAdvice['action']; pendingAction: OperationalAdvice['action']; pendingCount: number }>({
+    sig: '',
+    publishedAction: 'WAIT',
+    pendingAction: 'WAIT',
+    pendingCount: 0,
+  });
   const [actions, setActions] = useState<PlayerActionEvent[]>([]);
   const [street, setStreet] = useState<Street>('preflop');
   const [handNumber, setHandNumber] = useState(0);
@@ -85,6 +91,8 @@ export function App() {
   const pollIntervalMs = 100;
   const dealerSeatRef = useRef(dealerSeat);
   dealerSeatRef.current = dealerSeat;
+  const dealerCandidateRef = useRef<{ seat: number | null; streak: number }>({ seat: null, streak: 0 });
+  const activeSeatAbsentStreakRef = useRef<number[]>([0, 0, 0, 0, 0, 0]);
   const cardPickerOpenRef = useRef(false);
   cardPickerOpenRef.current = cardPickerTarget !== null;
   const manualOverridesRef = useRef<{
@@ -145,10 +153,48 @@ export function App() {
     }
   }, []);
 
-  const ingestSnapshot = useCallback((nextSnap: TableSnapshot) => {
+  const ingestSnapshot = useCallback((nextSnap: TableSnapshot, immediateAdvice = false) => {
     const result = stateMachineRef.current.processSnapshot(nextSnap);
     setSnapshot(nextSnap);
-    setAdvice(result.advice);
+    const cardsSig = `${nextSnap.heroCards.map((c) => c.rank + c.suit).join(',')}|${nextSnap.boardCards.map((c) => c.rank + c.suit).join(',')}`;
+    const prevHold = stableAdviceHoldRef.current;
+    const nextAction = result.advice.action;
+    if (
+      immediateAdvice ||
+      nextSnap.source !== 'screen' ||
+      nextSnap.heroCards.length < 2 ||
+      prevHold.sig !== cardsSig ||
+      prevHold.publishedAction === nextAction
+    ) {
+      stableAdviceHoldRef.current = {
+        sig: cardsSig,
+        publishedAction: nextAction,
+        pendingAction: nextAction,
+        pendingCount: 0,
+      };
+      setAdvice(result.advice);
+    } else {
+      // Same Hero+Board cards: require 2 consecutive scans with the SAME new action before flipping advice color/action
+      // so a single noisy frame (e.g. CALL -> FOLD -> CALL) never flashes!
+      const samePending = prevHold.pendingAction === nextAction;
+      const nextCount = samePending ? prevHold.pendingCount + 1 : 1;
+      if (nextCount >= 2) {
+        stableAdviceHoldRef.current = {
+          sig: cardsSig,
+          publishedAction: nextAction,
+          pendingAction: nextAction,
+          pendingCount: 0,
+        };
+        setAdvice(result.advice);
+      } else {
+        stableAdviceHoldRef.current = {
+          sig: cardsSig,
+          publishedAction: prevHold.publishedAction,
+          pendingAction: nextAction,
+          pendingCount: nextCount,
+        };
+      }
+    }
     setActions(result.actions);
     setStreet(result.street);
     setHandNumber(result.handNumber);
@@ -251,15 +297,44 @@ export function App() {
       let activeBounds = quickBounds;
       let detectedHeroCards = 0;
 
-      if (quickBounds.confidence >= 0.7) {
-        const detDealer = detectDealerSeatOnTable(canvas, quickBounds);
-        if (detDealer !== null && detDealer !== dealerSeatRef.current) {
+      const confirmDealerCandidate = (detDealer: number | null) => {
+        if (detDealer === null || detDealer === dealerSeatRef.current) {
+          dealerCandidateRef.current = { seat: null, streak: 0 };
+          return;
+        }
+        // In live play, NEVER switch dealerSeat while Hero already holds 2 cards on the current hand
+        // unless the candidate persists for >= 4 consecutive scans (~400ms) OR Hero currently has 0 cards (between hands)!
+        const heroInHandNow = (latestScannedRef.current.heroLen ?? 0) >= 2;
+        const requiredStreak = forceFullScan ? 1 : heroInHandNow ? 5 : 2;
+        if (dealerCandidateRef.current.seat === detDealer) {
+          dealerCandidateRef.current.streak += 1;
+        } else {
+          dealerCandidateRef.current = { seat: detDealer, streak: 1 };
+        }
+        if (dealerCandidateRef.current.streak >= requiredStreak) {
           nextDealerSeat = detDealer;
           setDealerSeat(detDealer);
+          dealerCandidateRef.current = { seat: null, streak: 0 };
         }
+      };
+
+      if (quickBounds.confidence >= 0.7) {
+        confirmDealerCandidate(detectDealerSeatOnTable(canvas, quickBounds));
         // Only scan active opponent seats when Hero actually has cards on the table!
         if ((latestScannedRef.current.heroLen ?? 0) > 0 || forceFullScan) {
-          activeSeats = detectActiveSeats(canvas, quickBounds);
+          const rawActive = detectActiveSeats(canvas, quickBounds);
+          activeSeats = rawActive.map((isAct, idx) => {
+            if (idx === 0) return true;
+            if (isAct) {
+              activeSeatAbsentStreakRef.current[idx] = 0;
+              return true;
+            }
+            activeSeatAbsentStreakRef.current[idx] += 1;
+            // Require 3 consecutive absent scans before dropping a seat as folded (prevents blinking nameplates from oscillating activeOpponents!)
+            return forceFullScan ? false : activeSeatAbsentStreakRef.current[idx] < 3;
+          });
+        } else {
+          activeSeatAbsentStreakRef.current = [0, 0, 0, 0, 0, 0];
         }
       }
 
@@ -269,9 +344,8 @@ export function App() {
         detectedHeroCards = adapted.detectedHeroCards;
         lastAutoAdaptAtRef.current = now;
         lastTableBoundsRef.current = adapted.bounds;
-        if (adapted.bounds.confidence >= 0.7 && adapted.dealerSeat !== null && adapted.dealerSeat !== dealerSeatRef.current) {
-          nextDealerSeat = adapted.dealerSeat;
-          setDealerSeat(adapted.dealerSeat);
+        if (adapted.bounds.confidence >= 0.7 && adapted.dealerSeat !== null) {
+          confirmDealerCandidate(adapted.dealerSeat);
         }
         if (adapted.detectedHeroCards > 0 || adapted.detectedBoardCards > 0 || adapted.bounds.confidence >= 0.7) {
           const movedSignificantly = adapted.rois.some((nr, idx) => {
@@ -536,12 +610,20 @@ export function App() {
       boardCards: filteredBoard,
       source: 'manual',
     };
-    ingestSnapshot(updated);
+    ingestSnapshot(updated, true);
   };
 
   const handleResetSession = () => {
     stopRecording();
     clearManualOverrides();
+    dealerCandidateRef.current = { seat: null, streak: 0 };
+    activeSeatAbsentStreakRef.current = [0, 0, 0, 0, 0, 0];
+    stableAdviceHoldRef.current = {
+      sig: '',
+      publishedAction: 'WAIT',
+      pendingAction: 'WAIT',
+      pendingCount: 0,
+    };
     stateMachineRef.current.resetSession();
     screenReaderRef.current.resetCache();
     setSnapshot(null);
