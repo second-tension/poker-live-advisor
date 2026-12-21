@@ -94,10 +94,14 @@ export class ScreenTableReader {
     const threshold = options.diffThreshold ?? 0.022;
     const changedRois: RoiBox[] = [];
 
+    // Sensitive 0.6% threshold for hero_card & seat_bet so even small card animation settle or bet pill changes trigger immediately!
     for (const roi of rois) {
-      // Bet pills and Pot text occupy a small fraction of their ROI box; use a sensitive 0.6% threshold so bets/raises are never missed!
       const roiThreshold =
-        roi.category === 'seat_bet' ? 0.006 : roi.category === 'pot' ? 0.010 : threshold;
+        roi.category === 'hero_card' || roi.category === 'seat_bet'
+          ? 0.006
+          : roi.category === 'pot'
+            ? 0.010
+            : threshold;
       if (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, roi) >= roiThreshold) {
         changedRois.push(roi);
       }
@@ -241,10 +245,9 @@ export class ScreenTableReader {
 
     const stackRois = seatRois.filter((r) => r.category === 'seat_stack');
     const unreadStacks = stackRois.filter((r) => r.seatIndex !== undefined && this.cachedStacks[r.seatIndex] === null);
-    // When Hero cards are not yet read OR Action Bar just became Hero's turn, prioritize Hero cards + ActionBar + Pot + Bets first
-    // and skip stack OCR for that instant frame so Hero gets an advice readout in <20ms!
-    const urgentHeroOrTurn =
-      cardRois.some((r) => r.category === 'hero_card') || actionBarChanged;
+    const heroRoisToRead = cardRois.filter((r) => r.category === 'hero_card');
+    const heroMissingAndVisible = heroRoisToRead.length > 0;
+    const urgentHeroOrTurn = heroMissingAndVisible || actionBarChanged;
     const orderedStacks = urgentHeroOrTurn
       ? []
       : options.forceFullScan

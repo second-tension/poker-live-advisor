@@ -36,7 +36,7 @@ export function App() {
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(false);
   const [fourColorDeck, setFourColorDeck] = useState(false);
   const [strategyMode, setStrategyMode] = useState<StrategyMode>('standard');
-  const [pollIntervalMs] = useState(80);
+  const [pollIntervalMs] = useState(50);
   const [smallBlind, setSmallBlind] = useState(0.01);
   const [bigBlind, setBigBlind] = useState(0.02);
   const [dealerSeat, setDealerSeat] = useState(0);

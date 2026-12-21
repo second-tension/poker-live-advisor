@@ -2824,12 +2824,14 @@ export async function readCardRoiWithDebug(
     return cand;
   };
 
+  // Also: run fastTemplateMatcher BEFORE Tesseract (if fastMatch >= 0.70 on Hero, skip Tesseract completely: <1ms!),
+  // AND if fastMatch < 0.70 on Hero, run at most ONE Tesseract call (NOT 3 serial calls!) and skip grayRetry if fastMatch >= 0.56 already gave a clean match!
   const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit);
   const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.48 && rankAspectRatio <= 0.78 && !isWideTwoDigit);
   const fastJValid = fastMatch?.rank !== 'J' || rankAspectRatio <= 0.72;
   const fastFourValid = fastMatch?.rank !== '4' || rankAspectRatio >= 0.45;
   const fastKValid = fastMatch?.rank !== 'K' || !isWideTwoDigit;
-  const fastThreshold = roi.category === 'hero_card' ? 0.72 : 0.76;
+  const fastThreshold = roi.category === 'hero_card' ? 0.66 : 0.74;
   if (fastMatch && fastMatch.score >= fastThreshold && fastTenValid && fastEightValid && fastJValid && fastFourValid && fastKValid) {
     rank = disambiguateQvs6(fastMatch.rank);
     rawRankText = fastMatch.angle ? `TPL(${fastMatch.angle}°):${rank}` : `TPL:${rank}`;
@@ -2868,85 +2870,53 @@ export async function readCardRoiWithDebug(
         rank = /[1IL]/.test(rawRankText.toUpperCase()) ? 'J' : null;
       }
 
-    if (!rank && fastMatch && fastMatch.score >= 0.56 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit)) && (fastMatch.rank !== '4' || rankAspectRatio >= 0.45) && (fastMatch.rank !== 'K' || !isWideTwoDigit) && (fastMatch.rank !== 'J' || rankAspectRatio <= 0.72)) {
-      rank = fastMatch.rank;
-      rawRankText = `TPL~:${fastMatch.rank}`;
+    if (!rank && fastMatch && fastMatch.score >= 0.54 && (fastMatch.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit)) && (fastMatch.rank !== '4' || rankAspectRatio >= 0.45) && (fastMatch.rank !== 'K' || !isWideTwoDigit) && (fastMatch.rank !== 'J' || rankAspectRatio <= 0.72)) {
+      rank = disambiguateQvs6(fastMatch.rank);
+      rawRankText = `TPL~:${rank}`;
       confidence = Math.round(fastMatch.score * 100);
     }
   }
 
-  // Also check if `rankBand` actually starts at the very top of a tilted/rotated Hero card where top 3px had empty space,
-  // or if `mask` has dark pixels touching the top edge (card-border corner) that merged with `rankBand`!
-  // If `effectiveRankBox` is tiny or confidence is 0, retry OCR directly on the cropped grayscale corner top-half (skipping binary mask distortions)!
-  // If `hero_2` (or any card) still has no rank OR low-confidence rank, test rotated fast template matching directly on the tight rank box
-  // AND as a last resort on `hero_card`, retry `matchRankFast` on a raw grayscale-thresholded top-left crop (in case Otsu/border cleaning clipped part of '9'!)
-  if (roi.category === 'hero_card' && (!rank || confidence < 45)) {
-    const grayRetry = document.createElement('canvas');
-    grayRetry.width = Math.max(24, resolvedRankBox.x1 - resolvedRankBox.x0 + 1 + 20);
-    grayRetry.height = Math.max(24, resolvedRankBox.y1 - resolvedRankBox.y0 + 1 + 20);
-    const gctx = grayRetry.getContext('2d');
-    if (gctx) {
-      gctx.fillStyle = '#ffffff';
-      gctx.fillRect(0, 0, grayRetry.width, grayRetry.height);
-      const rw = Math.max(1, resolvedRankBox.x1 - resolvedRankBox.x0 + 1);
-      const rh = Math.max(1, resolvedRankBox.y1 - resolvedRankBox.y0 + 1);
-      gctx.drawImage(cropped, startX + resolvedRankBox.x0, resolvedRankBox.y0, rw, rh, 10, 10, rw, rh);
-      const retryData = await recognizeRankSafe(grayRetry);
-      const retryRank = normalizeRankText(retryData.text);
-      const retryConf = retryData.confidence;
-      const resolvedAr = rw / Math.max(1, rh);
-      if (retryRank && retryConf > confidence && (retryConf >= 20 || (fastMatch && fastMatch.rank === retryRank && fastMatch.score >= 0.48))) {
-        if (!(retryRank === 'T' && (!isWideTwoDigit || resolvedAr < 0.72) && !retryData.text.includes('10'))) {
-          rank = retryRank;
-          rawRankText = retryData.text;
-          confidence = retryConf;
-        }
-      } else if (!rank && retryRank && retryConf >= 12) {
-        if (!(retryRank === 'T' && (!isWideTwoDigit || resolvedAr < 0.72) && !retryData.text.includes('10'))) {
-          rank = retryRank;
-          rawRankText = retryData.text;
-          confidence = retryConf;
-        }
+  // Only run a single fallback OCR if rank is STILL null (never spend an extra 200ms Tesseract retry when rank is already identified!)
+  if (roi.category === 'hero_card' && !rank) {
+    const topHalfBox = findTightForegroundBox(mask, width, height, {
+      x0: 0,
+      y0: 0,
+      x1: width - 1,
+      y1: Math.min(height - 1, Math.floor(height * 0.52)),
+    });
+    if (topHalfBox) {
+      const fallbackMatch = matchBestRankOrientation(mask, width, topHalfBox);
+      if (
+        fallbackMatch &&
+        fallbackMatch.score >= 0.54 &&
+        (fallbackMatch.rank !== 'T' || (isWideTwoDigit && (topHalfBox.x1 - topHalfBox.x0 + 1) / Math.max(1, topHalfBox.y1 - topHalfBox.y0 + 1) >= 0.62))
+      ) {
+        rank = disambiguateQvs6(fallbackMatch.rank);
+        rawRankText = `TPL!:${rank}`;
+        confidence = Math.round(fallbackMatch.score * 100);
       }
     }
-    // If `hero_1` or `hero_2` still has no rank (e.g. tight border or tilted glyph), run deskewed template matching directly on the raw corner top-half (`0..58%` of height)!
-    if (!rank && roi.category === 'hero_card') {
-      const topHalfBox = findTightForegroundBox(mask, width, height, {
-        x0: 0,
-        y0: 0,
-        x1: width - 1,
-        y1: Math.min(height - 1, Math.floor(height * 0.52)),
-      });
-      if (topHalfBox) {
-        const fallbackMatch = matchBestRankOrientation(mask, width, topHalfBox);
-        if (
-          fallbackMatch &&
-          fallbackMatch.score >= 0.56 &&
-          (fallbackMatch.rank !== 'T' || (isWideTwoDigit && (topHalfBox.x1 - topHalfBox.x0 + 1) / Math.max(1, topHalfBox.y1 - topHalfBox.y0 + 1) >= 0.62))
-        ) {
-          rank = fallbackMatch.rank;
-          rawRankText = `TPL!:${fallbackMatch.rank}`;
-          confidence = Math.round(fallbackMatch.score * 100);
-        } else {
-          // Last resort on `hero_card`: OCR the raw top-left grayscale corner `(0..72% width, 0..38% height)` directly (skipping mask splitting!)
-          const cornerTopW = Math.max(16, Math.floor(width * (isHeroLeftSlice ? 0.72 : 0.68)));
-          const cornerTopH = Math.max(16, Math.floor(height * 0.42));
-          const cRetry = document.createElement('canvas');
-          cRetry.width = cornerTopW + 20;
-          cRetry.height = cornerTopH + 20;
-          const crctx = cRetry.getContext('2d');
-          if (crctx) {
-            crctx.fillStyle = '#ffffff';
-            crctx.fillRect(0, 0, cRetry.width, cRetry.height);
-            crctx.drawImage(cropped, startX, 0, cornerTopW, cornerTopH, 10, 10, cornerTopW, cornerTopH);
-            const crData = await recognizeRankSafe(cRetry);
-            const crRank = normalizeRankText(crData.text);
-            const crConf = crData.confidence;
-            if (crRank && crConf >= 20 && !(crRank === 'T' && !crData.text.includes('10'))) {
-              rank = crRank;
-              rawRankText = crData.text;
-              confidence = crConf;
-            }
+    if (!rank) {
+      const grayRetry = document.createElement('canvas');
+      grayRetry.width = Math.max(24, resolvedRankBox.x1 - resolvedRankBox.x0 + 1 + 20);
+      grayRetry.height = Math.max(24, resolvedRankBox.y1 - resolvedRankBox.y0 + 1 + 20);
+      const gctx = grayRetry.getContext('2d');
+      if (gctx) {
+        gctx.fillStyle = '#ffffff';
+        gctx.fillRect(0, 0, grayRetry.width, grayRetry.height);
+        const rw = Math.max(1, resolvedRankBox.x1 - resolvedRankBox.x0 + 1);
+        const rh = Math.max(1, resolvedRankBox.y1 - resolvedRankBox.y0 + 1);
+        gctx.drawImage(cropped, startX + resolvedRankBox.x0, resolvedRankBox.y0, rw, rh, 10, 10, rw, rh);
+        const retryData = await recognizeRankSafe(grayRetry);
+        const retryRank = normalizeRankText(retryData.text);
+        const retryConf = retryData.confidence;
+        const resolvedAr = rw / Math.max(1, rh);
+        if (retryRank && retryConf >= 15) {
+          if (!(retryRank === 'T' && (!isWideTwoDigit || resolvedAr < 0.72) && !retryData.text.includes('10'))) {
+            rank = retryRank;
+            rawRankText = retryData.text;
+            confidence = retryConf;
           }
         }
       }
