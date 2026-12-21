@@ -40,10 +40,10 @@ export const PokerTableView: React.FC<PokerTableViewProps> = ({
         Clicca una carta per correggerla
       </div>
       {/* Felt */}
-      <div className="absolute inset-8 rounded-[140px] bg-gradient-to-b from-emerald-900/75 to-emerald-950/90 border-[6px] border-amber-950/80 shadow-[inset_0_0_50px_rgba(0,0,0,0.65)]" />
+      <div className="absolute inset-8 rounded-[140px] bg-gradient-to-b from-emerald-900/75 to-emerald-950/90 border-[6px] border-amber-950/80 shadow-[inset_0_0_50px_rgba(0,0,0,0.65)] pointer-events-none" />
 
       {/* Center Pot + Board */}
-      <div className="relative z-10 h-full flex flex-col items-center justify-center">
+      <div className="relative z-30 h-full flex flex-col items-center justify-center">
         <div className="mb-2 px-3.5 py-1 rounded-full bg-slate-950/85 border border-amber-500/40 text-amber-300 text-xs font-bold shadow">
           POT: {snapshot ? `€${snapshot.pot.toFixed(2)}` : '€0.00'}
         </div>
@@ -125,7 +125,7 @@ export const PokerTableView: React.FC<PokerTableViewProps> = ({
         return (
           <div
             key={seat.seatIndex}
-            className={`absolute z-20 ${posClass} min-w-[116px] max-w-[138px] rounded-xl px-2.5 py-1.5 border text-xs transition ${
+            className={`absolute z-20 pointer-events-none ${posClass} min-w-[116px] max-w-[138px] rounded-xl px-2.5 py-1.5 border text-xs transition ${
               !seat.inHand
                 ? 'bg-slate-950/60 border-slate-800/70 opacity-45'
                 : seat.isActiveTurn

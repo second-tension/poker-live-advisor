@@ -83,6 +83,8 @@ export function App() {
   roisRef.current = rois;
   const dealerSeatRef = useRef(dealerSeat);
   dealerSeatRef.current = dealerSeat;
+  const cardPickerOpenRef = useRef(false);
+  cardPickerOpenRef.current = cardPickerTarget !== null;
   const manualOverridesRef = useRef<{
     hero: Record<number, Card | null>;
     board: Record<number, Card | null>;
@@ -217,6 +219,7 @@ export function App() {
   const runSourceScan = useCallback(
     async (source: HTMLVideoElement | HTMLImageElement, w: number, h: number, forceFullScan = false) => {
       if (w === 0 || h === 0) return;
+      if (cardPickerOpenRef.current && !forceFullScan) return;
       if (!hiddenCanvasRef.current) {
         hiddenCanvasRef.current = document.createElement('canvas');
       }
@@ -320,17 +323,18 @@ export function App() {
         let finalSnap = scannedSnap;
 
         if (hasOverrides) {
-          // Only auto-clear manual overrides when a genuine NEW hand starts (after a 1200ms grace period so an in-flight async scan never wipes a just-edited card!)
-          const pastGrace = Date.now() - ov.editedAt > 1200;
+          // Only auto-clear manual overrides when a genuine NEW hand starts:
+          // - Never wipe manual Hero overrides just because OCR transiently read `heroCards.length === 0`!
+          // - Only clear if BOTH board cleared from >= 3 cards to 0 (new hand dealt after flop/turn/river)
+          //   OR Hero cards genuinely changed to 2 DIFFERENT readable cards on a fresh preflop!
+          const pastGrace = Date.now() - ov.editedAt > 1500;
           const scannedBoardCleared = ov.boardLenAtEdit >= 3 && scannedSnap.boardCards.length === 0;
-          const scannedHeroCleared = ov.scannedHeroAtEdit !== '' && scannedSnap.heroCards.length === 0;
           const scannedHeroDealtNewHand =
             ov.scannedHeroAtEdit !== '' &&
             scannedSnap.heroCards.length === 2 &&
             latestScannedRef.current.heroSig !== ov.scannedHeroAtEdit &&
-            scannedSnap.boardCards.length === 0 &&
-            ov.boardLenAtEdit >= 3;
-          if (pastGrace && (scannedBoardCleared || scannedHeroCleared || scannedHeroDealtNewHand)) {
+            scannedSnap.boardCards.length === 0;
+          if (pastGrace && (scannedBoardCleared || scannedHeroDealtNewHand)) {
             clearManualOverrides();
           } else {
             const mergedHero: (Card | null)[] = [
@@ -341,6 +345,9 @@ export function App() {
               const idx = Number(k);
               if (idx === 0 || idx === 1) mergedHero[idx] = v;
             }
+            // If user edited Hero #2 when Hero #1 was null, avoid collapsing Hero #2 into index 0 in UI
+            // while still keeping valid Cards for decisionEngine!
+            const finalHeroCards = mergedHero.filter((c): c is Card => Boolean(c));
             const mergedBoard: (Card | null)[] = [
               scannedSnap.boardCards[0] ?? null,
               scannedSnap.boardCards[1] ?? null,
@@ -354,7 +361,7 @@ export function App() {
             }
             finalSnap = {
               ...scannedSnap,
-              heroCards: mergedHero.filter((c): c is Card => Boolean(c)),
+              heroCards: finalHeroCards,
               boardCards: mergedBoard.filter((c): c is Card => Boolean(c)),
             };
           }
@@ -490,15 +497,15 @@ export function App() {
     };
 
     const nextHero: (Card | null)[] = [
-      baseSnapshot.heroCards[0] ?? null,
-      baseSnapshot.heroCards[1] ?? null,
+      manualOverridesRef.current.hero[0] ?? baseSnapshot.heroCards[0] ?? null,
+      manualOverridesRef.current.hero[1] ?? baseSnapshot.heroCards[1] ?? null,
     ];
     const nextBoard: (Card | null)[] = [
-      baseSnapshot.boardCards[0] ?? null,
-      baseSnapshot.boardCards[1] ?? null,
-      baseSnapshot.boardCards[2] ?? null,
-      baseSnapshot.boardCards[3] ?? null,
-      baseSnapshot.boardCards[4] ?? null,
+      manualOverridesRef.current.board[0] ?? baseSnapshot.boardCards[0] ?? null,
+      manualOverridesRef.current.board[1] ?? baseSnapshot.boardCards[1] ?? null,
+      manualOverridesRef.current.board[2] ?? baseSnapshot.boardCards[2] ?? null,
+      manualOverridesRef.current.board[3] ?? baseSnapshot.boardCards[3] ?? null,
+      manualOverridesRef.current.board[4] ?? baseSnapshot.boardCards[4] ?? null,
     ];
 
     if (cardPickerTarget.type === 'hero') {
@@ -830,6 +837,7 @@ export function App() {
 
       {cardPickerTarget && (
         <CardPickerModal
+          key={`${cardPickerTarget.type}-${cardPickerTarget.index}`}
           title={
             cardPickerTarget.type === 'hero'
               ? `Imposta Carta Hero #${cardPickerTarget.index + 1}`
