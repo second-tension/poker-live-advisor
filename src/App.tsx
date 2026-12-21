@@ -88,10 +88,35 @@ export function App() {
     board: Record<number, Card | null>;
     boardLenAtEdit: number;
     heroSigAtEdit: string;
-  }>({ hero: {}, board: {}, boardLenAtEdit: 0, heroSigAtEdit: '' });
+    scannedBoardAtEdit: string;
+    scannedHeroAtEdit: string;
+    editedAt: number;
+  }>({
+    hero: {},
+    board: {},
+    boardLenAtEdit: 0,
+    heroSigAtEdit: '',
+    scannedBoardAtEdit: '',
+    scannedHeroAtEdit: '',
+    editedAt: 0,
+  });
+  const latestScannedRef = useRef<{ heroSig: string; boardSig: string; heroLen: number; boardLen: number }>({
+    heroSig: '',
+    boardSig: '',
+    heroLen: 0,
+    boardLen: 0,
+  });
 
   const clearManualOverrides = useCallback(() => {
-    manualOverridesRef.current = { hero: {}, board: {}, boardLenAtEdit: 0, heroSigAtEdit: '' };
+    manualOverridesRef.current = {
+      hero: {},
+      board: {},
+      boardLenAtEdit: 0,
+      heroSigAtEdit: '',
+      scannedBoardAtEdit: '',
+      scannedHeroAtEdit: '',
+      editedAt: 0,
+    };
   }, []);
 
   const handleStrategyChange = useCallback((nextMode: StrategyMode) => {
@@ -284,14 +309,28 @@ export function App() {
       if (scanResult) {
         setLastScanLatencyMs(scanResult.latencyMs);
         const scannedSnap = scanResult.snapshot;
+        latestScannedRef.current = {
+          heroSig: scannedSnap.heroCards.map((c) => `${c.rank}${c.suit}`).join(','),
+          boardSig: scannedSnap.boardCards.map((c) => `${c.rank}${c.suit}`).join(','),
+          heroLen: scannedSnap.heroCards.length,
+          boardLen: scannedSnap.boardCards.length,
+        };
         const ov = manualOverridesRef.current;
         const hasOverrides = Object.keys(ov.hero).length > 0 || Object.keys(ov.board).length > 0;
         let finalSnap = scannedSnap;
 
         if (hasOverrides) {
+          // Only auto-clear manual overrides when a genuine NEW hand starts (after a 1200ms grace period so an in-flight async scan never wipes a just-edited card!)
+          const pastGrace = Date.now() - ov.editedAt > 1200;
           const scannedBoardCleared = ov.boardLenAtEdit >= 3 && scannedSnap.boardCards.length === 0;
-          const scannedHeroCleared = ov.heroSigAtEdit !== '' && scannedSnap.heroCards.length === 0;
-          if (scannedBoardCleared || scannedHeroCleared) {
+          const scannedHeroCleared = ov.scannedHeroAtEdit !== '' && scannedSnap.heroCards.length === 0;
+          const scannedHeroDealtNewHand =
+            ov.scannedHeroAtEdit !== '' &&
+            scannedSnap.heroCards.length === 2 &&
+            latestScannedRef.current.heroSig !== ov.scannedHeroAtEdit &&
+            scannedSnap.boardCards.length === 0 &&
+            ov.boardLenAtEdit >= 3;
+          if (pastGrace && (scannedBoardCleared || scannedHeroCleared || scannedHeroDealtNewHand)) {
             clearManualOverrides();
           } else {
             const mergedHero: (Card | null)[] = [
@@ -425,33 +464,61 @@ export function App() {
   }, [isRecording, pollIntervalMs, runScreenScan]);
 
   const handleManualCardUpdate = (newCard: Card | null) => {
-    if (!cardPickerTarget || !snapshot) return;
-    const nextHero = [...snapshot.heroCards];
-    const nextBoard = [...snapshot.boardCards];
+    if (!cardPickerTarget) return;
+    const baseSnapshot: TableSnapshot = snapshot ?? {
+      timestamp: Date.now(),
+      handNumber: Math.max(1, handNumber),
+      smallBlind,
+      bigBlind,
+      pot: Number((smallBlind + bigBlind).toFixed(2)),
+      heroCards: [],
+      boardCards: [],
+      dealerSeat,
+      seats: Array.from({ length: 6 }, (_, i) => ({
+        seatIndex: i,
+        name: i === 0 ? 'Hero' : `Seat ${i + 1}`,
+        stack: Number((bigBlind * 40).toFixed(2)),
+        bet: 0,
+        inHand: true,
+        isHero: i === 0,
+        isDealer: i === dealerSeat,
+        isActiveTurn: i === 0,
+        hasActedThisStreet: false,
+        position: (['BTN', 'SB', 'BB', 'UTG', 'MP', 'CO'] as const)[(i - dealerSeat + 6) % 6],
+      })),
+      source: 'manual',
+    };
+
+    const nextHero: (Card | null)[] = [
+      baseSnapshot.heroCards[0] ?? null,
+      baseSnapshot.heroCards[1] ?? null,
+    ];
+    const nextBoard: (Card | null)[] = [
+      baseSnapshot.boardCards[0] ?? null,
+      baseSnapshot.boardCards[1] ?? null,
+      baseSnapshot.boardCards[2] ?? null,
+      baseSnapshot.boardCards[3] ?? null,
+      baseSnapshot.boardCards[4] ?? null,
+    ];
 
     if (cardPickerTarget.type === 'hero') {
       manualOverridesRef.current.hero[cardPickerTarget.index] = newCard;
-      if (newCard) {
-        nextHero[cardPickerTarget.index] = newCard;
-      } else {
-        nextHero.splice(cardPickerTarget.index, 1);
-      }
+      nextHero[cardPickerTarget.index] = newCard;
     } else {
       manualOverridesRef.current.board[cardPickerTarget.index] = newCard;
-      if (newCard) {
-        nextBoard[cardPickerTarget.index] = newCard;
-      } else {
-        nextBoard.splice(cardPickerTarget.index, 1);
-      }
+      nextBoard[cardPickerTarget.index] = newCard;
     }
 
     const filteredHero = nextHero.filter((c): c is Card => Boolean(c));
     const filteredBoard = nextBoard.filter((c): c is Card => Boolean(c));
     manualOverridesRef.current.boardLenAtEdit = filteredBoard.length;
     manualOverridesRef.current.heroSigAtEdit = filteredHero.map((c) => `${c.rank}${c.suit}`).join(',');
+    manualOverridesRef.current.scannedBoardAtEdit = latestScannedRef.current.boardSig;
+    manualOverridesRef.current.scannedHeroAtEdit = latestScannedRef.current.heroSig;
+    manualOverridesRef.current.editedAt = Date.now();
 
     const updated: TableSnapshot = {
-      ...snapshot,
+      ...baseSnapshot,
       timestamp: Date.now(),
       heroCards: filteredHero,
       boardCards: filteredBoard,

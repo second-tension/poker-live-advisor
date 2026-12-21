@@ -19,10 +19,10 @@ export const CardBadge: React.FC<CardBadgeProps> = ({
 }) => {
   const sizeClasses =
     size === 'sm'
-      ? 'w-8 h-11 text-xs rounded-md'
+      ? 'w-9 h-12 text-xs rounded-md'
       : size === 'lg'
         ? 'w-14 h-20 text-lg rounded-xl'
-        : 'w-11 h-16 text-sm rounded-lg';
+        : 'w-12 h-[68px] text-sm rounded-lg';
 
   if (!card) {
     return (
@@ -48,11 +48,11 @@ export const CardBadge: React.FC<CardBadgeProps> = ({
     <button
       type="button"
       onClick={onClick}
-      className={`${sizeClasses} bg-white border border-slate-300 shadow-md flex flex-col items-center justify-center leading-none font-bold select-none hover:ring-2 hover:ring-emerald-400 transition ${colorClass}`}
+      className={`${sizeClasses} bg-white border border-slate-300 shadow-md flex flex-col items-center justify-center leading-none font-bold select-none hover:ring-2 hover:ring-emerald-400 transition cursor-pointer ${colorClass}`}
       title="Clicca per correggere manualmente"
     >
-      <span>{card.rank === 'T' ? '10' : card.rank}</span>
-      <span className="mt-0.5 text-[1.05em]">{SUIT_SYMBOL[card.suit]}</span>
+      <span className="text-[0.95em] leading-none">{card.rank === 'T' ? '10' : card.rank}</span>
+      <span className="mt-0.5 text-[1.45em] leading-none">{SUIT_SYMBOL[card.suit]}</span>
     </button>
   );
 };
