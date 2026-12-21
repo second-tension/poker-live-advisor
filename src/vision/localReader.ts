@@ -861,10 +861,12 @@ export interface ActionBarReadResult {
 
 export function getActionBarZone(potRoi: RoiBox, tableBounds?: { feltX: number; feltY: number; feltW: number; feltH: number; confidence: number }): RoiBox {
   if (tableBounds && tableBounds.confidence >= 0.7) {
-    const x = Math.max(0, tableBounds.feltX + tableBounds.feltW * 0.28);
-    const y = Math.min(0.84, Math.max(0.70, tableBounds.feltY + tableBounds.feltH * 0.88));
-    const w = Math.min(1 - x, Math.max(0.55, tableBounds.feltW * 0.80));
-    const h = Math.min(1 - y, Math.max(0.14, tableBounds.feltH * 0.34));
+    // Include the leftmost "Fold" button (which sits near the left edge of the table window, even left of feltX!)
+    // AND reach all the way to the bottom of the PokerStars window (even when tableBounds.feltH is ~0.68..0.78 on letterboxed/windowed captures!).
+    const x = Math.max(0, tableBounds.feltX - tableBounds.feltW * 0.14);
+    const y = Math.min(0.84, Math.max(0.68, tableBounds.feltY + tableBounds.feltH * 0.90));
+    const w = Math.min(1 - x, Math.max(0.66, tableBounds.feltW * 0.92));
+    const h = Math.min(1 - y, Math.max(0.18, tableBounds.feltH * 0.34));
     return {
       id: 'ps_action_bar',
       label: 'PS Action Bar',
@@ -875,8 +877,8 @@ export function getActionBarZone(potRoi: RoiBox, tableBounds?: { feltX: number; 
       h,
     };
   }
-  const x = Math.max(0, potRoi.x - 0.30);
-  const w = Math.min(0.92, 1 - x);
+  const x = Math.max(0, potRoi.x - 0.36);
+  const w = Math.min(0.96, 1 - x);
   return {
     id: 'ps_action_bar',
     label: 'PS Action Bar',
@@ -987,8 +989,9 @@ export async function readPokerStarsActionBar(
   }
 
   // Segment horizontal button regions using redColCounts (reliable even for 2-line buttons or wide spacing)
-  const minRedCol = Math.max(6, Math.floor(h * 0.10));
-  const buttonBoxes: Array<{ x0: number; x1: number; y0: number; y1: number }> = [];
+  // AND filter out small sizing shortcut pills ("Min", "3BB", "Pot", "Max") that sit in the upper-right row above the bet slider!
+  const minRedCol = Math.max(6, Math.floor(h * 0.14));
+  const rawButtonBoxes: Array<{ x0: number; x1: number; y0: number; y1: number }> = [];
   let inBtn = false;
   let bx0 = 0;
   let emptyGap = 0;
@@ -1004,7 +1007,7 @@ export async function readPokerStarsActionBar(
       if (emptyGap >= 6) {
         const bx1 = x - emptyGap;
         if (bx1 - bx0 + 1 >= Math.max(24, Math.floor(w * 0.06))) {
-          buttonBoxes.push({ x0: bx0, x1: bx1, y0: 0, y1: h - 1 });
+          rawButtonBoxes.push({ x0: bx0, x1: bx1, y0: 0, y1: h - 1 });
         }
         inBtn = false;
       }
@@ -1013,12 +1016,14 @@ export async function readPokerStarsActionBar(
   if (inBtn) {
     const bx1 = w - 1;
     if (bx1 - bx0 + 1 >= Math.max(24, Math.floor(w * 0.06))) {
-      buttonBoxes.push({ x0: bx0, x1: bx1, y0: 0, y1: h - 1 });
+      rawButtonBoxes.push({ x0: bx0, x1: bx1, y0: 0, y1: h - 1 });
     }
   }
 
-  // Tighten vertical bounds of each button box to its red background
-  for (const bb of buttonBoxes) {
+  // Tighten vertical bounds of each button box to its red background,
+  // and ONLY keep primary main action buttons (taller buttons near bottom of actionBarZone, rejecting small upper-right "Min / 3BB / Pot / Max" pills!).
+  const buttonBoxes: Array<{ x0: number; x1: number; y0: number; y1: number }> = [];
+  for (const bb of rawButtonBoxes) {
     let minY = h;
     let maxY = -1;
     for (let y = 0; y < h; y++) {
@@ -1034,8 +1039,16 @@ export async function readPokerStarsActionBar(
     if (maxY >= minY) {
       bb.y0 = minY;
       bb.y1 = maxY;
+      buttonBoxes.push(bb);
     }
   }
+  const maxBtnH = buttonBoxes.reduce((m, b) => Math.max(m, b.y1 - b.y0 + 1), 0);
+  const filteredButtonBoxes = buttonBoxes.filter((bb) => {
+    const bh = bb.y1 - bb.y0 + 1;
+    const bw = bb.x1 - bb.x0 + 1;
+    const isShortShortcutPill = maxBtnH >= 24 && bh < maxBtnH * 0.62 && bb.y1 < h * 0.58;
+    return !isShortShortcutPill && bw >= Math.max(20, Math.floor(w * 0.055)) && bh >= Math.max(16, Math.floor(maxBtnH * 0.55));
+  });
 
   const state: HeroActionBarState = {
     hasTurn: true,
@@ -1086,10 +1099,11 @@ export async function readPokerStarsActionBar(
 
   const unresolvedButtons: Array<{ x0: number; y0: number; x1: number; y1: number; lineBands: Array<{ x0: number; y0: number; x1: number; y1: number }> }> = [];
 
-  for (const bb of buttonBoxes) {
+  for (const bb of filteredButtonBoxes) {
     // Extract vertical text bands INSIDE this individual button
     const localH = bb.y1 - bb.y0 + 1;
     const localW = bb.x1 - bb.x0 + 1;
+    if (localH <= 0 || localW <= 0) continue;
     const rowCounts = new Int32Array(localH);
     for (let dy = 0; dy < localH; dy++) {
       let c = 0;
@@ -1667,7 +1681,10 @@ export async function readCardRoiWithDebug(
     };
   }
 
+  // Keep card ROI rank/border crop at 3x (all slanted border/rank heuristics are tuned for 3x)
+  // and render a dedicated 6x high-res crop ONLY for suit pip color & shape classification (`suitColorCanvas` / `centerPipMaskArg`)!
   const cropped = cropRoiToCanvas(sourceCanvas, roi, 3);
+  const croppedSuitHiRes = cropRoiToCanvas(sourceCanvas, roi, 6);
   const cctx = cropped.getContext('2d', { willReadFrequently: true });
   if (!cctx) {
     return {
@@ -3148,45 +3165,103 @@ export async function readCardRoiWithDebug(
 
   let suitColorCanvas = suitCanvas;
   if (resolvedPipBox && resolvedPipBox.x1 > resolvedPipBox.x0 + 3 && resolvedPipBox.y1 > resolvedPipBox.y0 + 3) {
-    const pw = resolvedPipBox.x1 - resolvedPipBox.x0 + 1;
-    const ph = resolvedPipBox.y1 - resolvedPipBox.y0 + 1;
+    // Sample from the 6x high-resolution card canvas (`croppedSuitHiRes`) so even tiny corner pips on PokerStars
+    // become crisp 28-40px shapes where Club (♣) 3-lobe pinch vs Spade (♠) spear tip are unmistakably separated!
+    const scaleRatioX = croppedSuitHiRes.width / Math.max(1, cropped.width);
+    const scaleRatioY = croppedSuitHiRes.height / Math.max(1, cropped.height);
+    const pw = Math.max(8, Math.round((resolvedPipBox.x1 - resolvedPipBox.x0 + 1) * scaleRatioX));
+    const ph = Math.max(8, Math.round((resolvedPipBox.y1 - resolvedPipBox.y0 + 1) * scaleRatioY));
+    const hiX0 = Math.max(0, Math.round((startX + resolvedPipBox.x0) * scaleRatioX));
+    const hiY0 = Math.max(0, Math.round(resolvedPipBox.y0 * scaleRatioY));
+    const safeW = Math.min(pw, Math.max(1, croppedSuitHiRes.width - hiX0));
+    const safeH = Math.min(ph, Math.max(1, croppedSuitHiRes.height - hiY0));
+
     const pipCrop = document.createElement('canvas');
-    pipCrop.width = pw;
-    pipCrop.height = ph;
+    pipCrop.width = safeW;
+    pipCrop.height = safeH;
     const pctx = pipCrop.getContext('2d', { willReadFrequently: true });
     if (pctx) {
-      pctx.drawImage(suitCanvas, resolvedPipBox.x0, resolvedPipBox.y0, pw, ph, 0, 0, pw, ph);
+      pctx.drawImage(croppedSuitHiRes, hiX0, hiY0, safeW, safeH, 0, 0, safeW, safeH);
       suitColorCanvas = pipCrop;
-      const localPipImg = pctx.getImageData(0, 0, pw, ph);
-      // Use a strict foreground threshold on the white card background (`lum < 155`) for black pips,
-      // or fallback to `extractForegroundMask` for colored cards, so anti-aliased grey halo never thickens the Club waist into a Spade!
+      const localPipImg = pctx.getImageData(0, 0, safeW, safeH);
       const localExtracted = extractForegroundMask(localPipImg);
       if (!localExtracted.isInverted) {
-        for (let i = 0; i < pw * ph; i++) {
+        for (let i = 0; i < safeW * safeH; i++) {
           const p = i * 4;
           const r = localPipImg.data[p];
           const g = localPipImg.data[p + 1];
           const b = localPipImg.data[p + 2];
           const lum = 0.299 * r + 0.587 * g + 0.114 * b;
           const isColoredPip = Math.max(r, g, b) - Math.min(r, g, b) > 30 && lum < 200;
-          // Keep stricter `lum < 138` for black pips so anti-aliased grey halo never thickens ♠ into ♣,
-          // while preserving colored red/blue/green pips up to `lum < 200` so ♦ tips aren't truncated into ♥!
           localExtracted.mask[i] = lum < 138 || isColoredPip ? 1 : 0;
         }
       }
-      const tightLocalBox = findTightForegroundBox(localExtracted.mask, pw, ph, {
+      const tightLocalBox = findTightForegroundBox(localExtracted.mask, safeW, safeH, {
         x0: 0,
         y0: 0,
-        x1: pw - 1,
-        y1: ph - 1,
+        x1: safeW - 1,
+        y1: safeH - 1,
       });
       if (tightLocalBox) {
-        pipMaskArg = { mask: localExtracted.mask, width: pw, box: tightLocalBox };
+        pipMaskArg = { mask: localExtracted.mask, width: safeW, box: tightLocalBox };
       }
     }
   }
 
-  const suit = detectSuit(suitColorCanvas, fourColorDeck, pipMaskArg);
+  // Also inspect the large center suit pip on fully exposed cards (board_1..5 and hero_2) from the 6x canvas when available!
+  // On PokerStars, the large center pip (x = 30..85%, y = 38..90%) is 2.5x larger and sharper than the tiny corner pip,
+  // making Spade (♠) vs Club (♣) dramatically easier to separate!
+  const centerPipMaskArg = (() => {
+    if (roi.id === 'hero_1') return undefined;
+    const hiCtx = croppedSuitHiRes.getContext('2d', { willReadFrequently: true });
+    if (!hiCtx) return undefined;
+    const cx0 = Math.floor(croppedSuitHiRes.width * 0.28);
+    const cy0 = Math.floor(croppedSuitHiRes.height * 0.36);
+    const cw = Math.max(16, Math.floor(croppedSuitHiRes.width * 0.56));
+    const ch = Math.max(16, Math.floor(croppedSuitHiRes.height * 0.54));
+    if (cx0 + cw > croppedSuitHiRes.width || cy0 + ch > croppedSuitHiRes.height) return undefined;
+    const cImg = hiCtx.getImageData(cx0, cy0, cw, ch);
+    const cExt = extractForegroundMask(cImg);
+    if (cExt.isInverted) return undefined;
+    let blackOrColoredPx = 0;
+    for (let i = 0; i < cw * ch; i++) {
+      const p = i * 4;
+      const r = cImg.data[p];
+      const g = cImg.data[p + 1];
+      const b = cImg.data[p + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const isColored = Math.max(r, g, b) - Math.min(r, g, b) > 30 && lum < 200;
+      cExt.mask[i] = lum < 138 || isColored ? 1 : 0;
+      if (cExt.mask[i]) blackOrColoredPx++;
+    }
+    if (blackOrColoredPx < 60) return undefined;
+    for (let x = 0; x < cw; x++) {
+      cExt.mask[x] = 0;
+      cExt.mask[(ch - 1) * cw + x] = 0;
+    }
+    for (let y = 0; y < ch; y++) {
+      cExt.mask[y * cw] = 0;
+      cExt.mask[y * cw + (cw - 1)] = 0;
+    }
+    const tight = findTightForegroundBox(cExt.mask, cw, ch, { x0: 1, y0: 1, x1: cw - 2, y1: ch - 2 });
+    if (!tight) return undefined;
+    const tw = tight.x1 - tight.x0 + 1;
+    const th = tight.y1 - tight.y0 + 1;
+    if (th < Math.max(24, Math.floor(croppedSuitHiRes.height * 0.16)) || tw / Math.max(1, th) < 0.50 || tw / Math.max(1, th) > 1.38) {
+      return undefined;
+    }
+    return { mask: cExt.mask, width: cw, box: tight };
+  })();
+
+  const cornerSuit = detectSuit(suitColorCanvas, fourColorDeck, pipMaskArg);
+  const centerSuit = centerPipMaskArg
+    ? detectSuit(suitColorCanvas, fourColorDeck, centerPipMaskArg)
+    : null;
+  const suit =
+    centerSuit &&
+    ((cornerSuit === 's' || cornerSuit === 'c') === (centerSuit === 's' || centerSuit === 'c'))
+      ? centerSuit
+      : cornerSuit;
 
   const detectedCard: Card | null = rank ? { rank, suit } : null;
 

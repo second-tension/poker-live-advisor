@@ -105,6 +105,14 @@ export const PokerTableView: React.FC<PokerTableViewProps> = ({
                     {snapshot.actionBar.betAmount !== null ? ` €${snapshot.actionBar.betAmount.toFixed(2)}` : ''}
                   </span>
                 )}
+                {!snapshot.actionBar.canFold &&
+                  !snapshot.actionBar.canCheck &&
+                  snapshot.actionBar.callAmount === null &&
+                  !snapshot.actionBar.betAction && (
+                    <span className="px-2 py-0.5 rounded bg-amber-950/80 border border-amber-500/40 text-amber-200 font-semibold">
+                      Bottoni rossi rilevati{snapshot.actionBar.labels.length > 0 ? `: ${snapshot.actionBar.labels.join(' · ')}` : ''}
+                    </span>
+                  )}
               </>
             )}
           </div>

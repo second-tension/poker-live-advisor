@@ -211,7 +211,9 @@ function findHeroCardSeam(canvas: HTMLCanvasElement, merged: PixelRect): number 
   // or `~ 0.25..0.44 * (uh / uwPx)` (exposed Card 1 strip is consistently ~22..38% of card height!).
   const expectedExposedW = (merged.h * 0.30) / Math.max(0.001, uwPx);
   const minSeamFrac = Math.max(0.14, Math.min(0.28, expectedExposedW * 0.48));
-  const maxSeamFrac = Math.min(0.52, Math.max(0.36, (merged.h * 0.56) / Math.max(0.001, uwPx)));
+  // Cap `maxSeamFrac` at `0.42` so a clipped right-side Card 2 (`A♠` overlapped on the right by FeedBett's nameplate)
+  // never lets `findHeroCardSeam` lock onto the big center `♠` pip (`x ~ 0.45..0.52`) instead of the true seam (`x ~ 0.25..0.38`)!
+  const maxSeamFrac = Math.min(0.42, Math.max(0.32, (merged.h * 0.48) / Math.max(0.001, uwPx)));
 
   let bestCol = -1;
   let bestScore = -Infinity;
@@ -908,26 +910,23 @@ export function autoAdaptRoisToFrame(
       const mergedBox: PixelRect = { x0: ux0, y0: uy0, x1: ux1, y1: uy1, w: uw, h: uh, area: largest.area };
       const card2MinW = (uh * 0.44) / pxAspect;
       const rightCard = cluster.find(
-        (c) => c.x0 >= ux0 + uw * 0.14 && c.h >= uh * 0.65 && c.area >= largest.area * 0.35,
+        (c) => c.x0 >= ux0 + uw * 0.14 && c.x0 <= ux0 + uw * 0.44 && c.h >= uh * 0.65 && c.area >= largest.area * 0.30,
       );
       // Estimate exposed Card 1 width from `uh` (~28% of card height on PokerStars) as well as unclipped `uwPx - 0.70*uh`.
       // When FeedBett's nameplate clips Card 2's right edge, `uwPx - 0.70*uh` underestimates Card 1 (`geomFrac` ~0.18),
       // while `(uh * 0.28) / uwPx` stays accurate (~0.27..0.34).
       const unclippedFrac = (uwPx - uh * 0.62) / Math.max(0.001, uwPx);
       const heightBasedFrac = (uh * 0.28) / Math.max(0.001, uwPx);
-      const geomFrac = Math.max(0.18, Math.min(0.46, Math.min(Math.max(unclippedFrac, heightBasedFrac), 0.36)));
+      const geomFrac = Math.max(0.18, Math.min(0.42, Math.min(Math.max(unclippedFrac, heightBasedFrac), 0.36)));
       const seamFrac = findHeroCardSeam(canvas, mergedBox);
       const rightCardFrac = rightCard ? (rightCard.x0 - ux0) / Math.max(0.001, uw) : null;
-      // Look for `rightCard` starting cleanly at Card 2's left white edge (`rightCard.x0 >= ux0 + uw * 0.14`).
-      // On dark-border Classic cards, Card 2 is ALREADY its own white connected component (`rightCardFrac <= 0.48`), so NEVER reject `rightCardFrac`!
-      // Only fall back to `seamFrac`/`geomFrac` when `rightCardFrac > 0.48` (which only happens if Card 2 was split past its giant center pip)!
       const rawSplitFrac =
-        rightCardFrac !== null && rightCardFrac >= 0.14 && rightCardFrac <= 0.48
+        rightCardFrac !== null && rightCardFrac >= 0.14 && rightCardFrac <= 0.44
           ? rightCardFrac
           : seamFrac !== null
             ? seamFrac
             : geomFrac;
-      const rawC2Start = ux0 + uw * Math.max(0.14, Math.min(0.54, rawSplitFrac + (rawSplitFrac === rightCardFrac ? 0.002 : 0.003)));
+      const rawC2Start = ux0 + uw * Math.max(0.14, Math.min(0.46, rawSplitFrac + (rawSplitFrac === rightCardFrac ? 0.002 : 0.003)));
       const c2Start = Math.max(ux0 + uw * 0.14, Math.min(ux1 - card2MinW, rawC2Start));
       const c2Y0 = rightCard ? rightCard.y0 : uy0;
       const c2H = rightCard ? rightCard.h : uh;
@@ -943,7 +942,7 @@ export function autoAdaptRoisToFrame(
         h: uh + 0.012,
       });
       // When FeedBett's nameplate clips Card 2's right edge (`ux1 - c2Start < 0.65 * uh / pxAspect`),
-      // `hero_2` width still only needs Card 2's top-left corner (`~0.68 * uh / pxAspect`) to read rank + pip cleanly!
+      // `hero_2` width still only needs Card 2's top-left corner (`~0.66 * uh / pxAspect`) to read rank + pip cleanly!
       setRoi('hero_2', {
         x: c2Start,
         y: Math.max(0, c2Y0 - 0.004),
@@ -951,23 +950,42 @@ export function autoAdaptRoisToFrame(
         h: c2H + 0.008,
       });
     } else if (uwPx >= uh * 0.45 && uh >= feltH * 0.12) {
-      // Only Card 2 (front/right card) was a contiguous white rectangle (Card 1's narrow exposed strip was fragmented by its rank/pip ink!).
-      // Place hero_2 directly on the detected front card, and place hero_1 directly to its left (`~0.34 * uh` wide)!
-      detectedHeroCards = 2;
-      const leftStripW = (uh * 0.34) / pxAspect;
-      const c1X = Math.max(0, ux0 - leftStripW);
-      setRoi('hero_1', {
-        x: c1X,
-        y: Math.max(0, uy0 - 0.010),
-        w: Math.max(0.018, ux0 - c1X + 0.002),
-        h: uh + 0.012,
-      });
-      setRoi('hero_2', {
-        x: Math.max(0, ux0 - 0.004),
-        y: Math.max(0, uy0 - 0.006),
-        w: Math.max(0.036, uw + 0.008),
-        h: uh + 0.008,
-      });
+      // Check if `ux0..ux1` actually contains a Card 1/Card 2 seam inside it (when FeedBett's nameplate overlaps Card 2's right half,
+      // the total visible white cluster `uwPx` can be ~0.68..0.77 * uh even with BOTH cards visible!).
+      const singleClusterBox: PixelRect = { x0: ux0, y0: uy0, x1: ux1, y1: uy1, w: uw, h: uh, area: largest.area };
+      const innerSeam = findHeroCardSeam(canvas, singleClusterBox);
+      if (innerSeam !== null && innerSeam >= 0.18 && innerSeam <= 0.46) {
+        detectedHeroCards = 2;
+        const c2Start = ux0 + uw * innerSeam;
+        setRoi('hero_1', {
+          x: Math.max(0, ux0 - 0.004),
+          y: Math.max(0, uy0 - 0.008),
+          w: Math.max(0.018, c2Start - ux0 + 0.004),
+          h: uh + 0.012,
+        });
+        setRoi('hero_2', {
+          x: c2Start,
+          y: Math.max(0, uy0 - 0.004),
+          w: Math.max(0.036, Math.min(0.10, (uh * 0.66) / pxAspect)),
+          h: uh + 0.008,
+        });
+      } else {
+        detectedHeroCards = 2;
+        const leftStripW = (uh * 0.34) / pxAspect;
+        const c1X = Math.max(0, ux0 - leftStripW);
+        setRoi('hero_1', {
+          x: c1X,
+          y: Math.max(0, uy0 - 0.010),
+          w: Math.max(0.018, ux0 - c1X + 0.002),
+          h: uh + 0.012,
+        });
+        setRoi('hero_2', {
+          x: Math.max(0, ux0 - 0.004),
+          y: Math.max(0, uy0 - 0.006),
+          w: Math.max(0.036, Math.max(uw + 0.008, (uh * 0.66) / pxAspect)),
+          h: uh + 0.008,
+        });
+      }
     }
   }
 
