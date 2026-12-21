@@ -1730,7 +1730,9 @@ export async function readCardRoiWithDebug(
       const sat = Math.max(r, g, b) - Math.min(r, g, b);
       if (lum > 185 && sat < 45) whiteCornerPx++;
     }
-    if (whiteCornerPx / Math.max(1, width * height) < 0.18) {
+    // Never reject `hero_2` when `ux0..ux1` is clipped on the right by the FeedBett nameplate —
+    // keep `hero_2` focused on the top-left corner (`ux1 - c2Start`) as long as `whiteCornerPx / area` is checked inside the white part!
+    if (whiteCornerPx / Math.max(1, width * height) < (roi.id === 'hero_2' ? 0.12 : 0.16)) {
       return {
         roiId: roi.id,
         label: roi.label,
@@ -3253,15 +3255,20 @@ export async function readCardRoiWithDebug(
     return { mask: cExt.mask, width: cw, box: tight };
   })();
 
-  const cornerSuit = detectSuit(suitColorCanvas, fourColorDeck, pipMaskArg);
-  const centerSuit = centerPipMaskArg
-    ? detectSuit(suitColorCanvas, fourColorDeck, centerPipMaskArg)
-    : null;
-  const suit =
-    centerSuit &&
-    ((cornerSuit === 's' || cornerSuit === 'c') === (centerSuit === 's' || centerSuit === 'c'))
-      ? centerSuit
-      : cornerSuit;
+  // Guard: if `centerPipMaskArg` throws or if `croppedSuitHiRes` isn't available, fall back safely to `cornerSuit`
+  let suit: Suit = detectSuit(suitColorCanvas, fourColorDeck, pipMaskArg);
+  if (centerPipMaskArg) {
+    try {
+      const centerSuit = detectSuit(suitColorCanvas, fourColorDeck, centerPipMaskArg);
+      const sameColorFamily =
+        (suit === 's' || suit === 'c') === (centerSuit === 's' || centerSuit === 'c');
+      if (sameColorFamily) {
+        suit = centerSuit;
+      }
+    } catch {
+      // Keep cornerSuit if center pip fails
+    }
+  }
 
   const detectedCard: Card | null = rank ? { rank, suit } : null;
 
