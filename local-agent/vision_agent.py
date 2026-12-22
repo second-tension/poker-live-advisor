@@ -534,6 +534,17 @@ class LocalVisionPipeline:
             if wins:
                 win = wins[0]
                 return {"left": int(win.left), "top": int(win.top), "width": int(win.width), "height": int(win.height)}
+        if self.args.monitor == 0:
+            # Auto-scan all monitors to find the one with the poker felt!
+            best_mon = dict(sct.monitors[1])
+            best_conf = 0.0
+            for m in sct.monitors[1:]:
+                raw = np.asarray(sct.grab(m))
+                _, _, _, _, c = detect_felt_bounds(raw[:, :, :3])
+                if c > best_conf:
+                    best_conf = c
+                    best_mon = dict(m)
+            return best_mon
         mon_idx = min(self.args.monitor, len(sct.monitors) - 1)
         return dict(sct.monitors[mon_idx])
 
@@ -555,11 +566,12 @@ class LocalVisionPipeline:
         if conf >= 0.7:
             self.last_felt = (fx, fy, fw, fh, conf)
         else:
-            fx, fy, fw, fh, conf = self.last_felt
+            fx, fy, fw, fh, _ = self.last_felt
         felt = (fx, fy, fw, fh)
 
         hero_boxes = detect_hero_card_boxes(bgr, felt) if conf >= 0.7 else []
-        if not hero_boxes:
+        board_boxes = detect_board_card_boxes(bgr, felt) if conf >= 0.7 else []
+        if not hero_boxes and not board_boxes:
             now = time.time()
             if self.last_hero_sig != "" or now - self.last_heartbeat_at >= 1.5:
                 self.last_hero_sig = ""
@@ -590,7 +602,7 @@ class LocalVisionPipeline:
             self.last_dealer = dealer_seat
 
         board_cards: List[Dict[str, str]] = []
-        for bx, by, bw, bh in detect_board_card_boxes(bgr, felt):
+        for bx, by, bw, bh in board_boxes:
             bcrop = crop_abs_norm(bgr, bx, by, bw, bh)
             bc = read_card_bgr(bcrop, self.bank, self.ocr, is_hero_left=False)
             if bc is not None:
@@ -693,7 +705,9 @@ async def serve(args: argparse.Namespace) -> None:
     async with websockets.serve(ws_handler, args.host, args.port):
         print(f"[Agent] WebSocket listening on ws://{args.host}:{args.port} (monitor={args.monitor}, window={args.window_title or 'full'}, ocr={'ON' if pipeline.ocr else 'OFF'})")
         with mss.mss() as sct:
+            print(f"[Agent] Available monitors ({len(sct.monitors) - 1}): {sct.monitors[1:]}")
             interval = max(0.03, args.interval_ms / 1000.0)
+            last_log = 0.0
             while True:
                 t_start = time.perf_counter()
                 if clients:
@@ -702,6 +716,11 @@ async def serve(args: argparse.Namespace) -> None:
                     bgr = raw[:, :, :3]
                     payload = pipeline.process_frame(bgr)
                     if payload is not None:
+                        snap = payload["snapshot"]
+                        now_log = time.time()
+                        if now_log - last_log >= 1.5 or snap["heroCards"] or snap["boardCards"]:
+                            print(f"[Scan] conf={payload.get('tableConf')} hero={snap['heroCards']} board={snap['boardCards']} pot={snap['pot']} ({payload['latencyMs']}ms)")
+                            last_log = now_log
                         msg = json.dumps(payload)
                         await asyncio.gather(*(c.send(msg) for c in list(clients)), return_exceptions=True)
                 elapsed = time.perf_counter() - t_start
@@ -712,7 +731,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Poker Live Advisor Local Vision Agent (Windows 11 / 2-color)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--monitor", type=int, default=1)
+    parser.add_argument("--monitor", type=int, default=0, help="0 = auto-detect monitor with table, 1/2/... = specific monitor")
     parser.add_argument("--window-title", default="", help="Optional partial window title of replay/video player")
     parser.add_argument("--interval-ms", type=int, default=65)
     parser.add_argument("--sb", type=float, default=0.01)
