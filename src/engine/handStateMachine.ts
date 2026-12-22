@@ -70,6 +70,10 @@ export class HandStateMachine {
     this.latestAdvice = null;
     this.heroFoldedCurrentHand = false;
     this.handCycleStage = 'waiting_deal';
+    this.lastRealDealKey = '';
+    this.lastDealerForHand = -1;
+    this.heroAbsentFrames = 0;
+    this.heroAbsentSince = 0;
   }
 
   public getState(): {
@@ -120,25 +124,56 @@ export class HandStateMachine {
     return 'preflop';
   }
 
+  private lastRealDealKey = '';
+  private lastDealerForHand = -1;
+  private heroAbsentFrames = 0;
+  private heroAbsentSince = 0;
+
   private isNewHand(prev: TableSnapshot | null, next: TableSnapshot): boolean {
     if (!prev) return true;
-    if (next.handNumber !== prev.handNumber && next.handNumber > 0) return true;
-    if (next.dealerSeat !== prev.dealerSeat) return true;
+    // Note: on screen/video feeds, `next.handNumber` is often just the UI's own counter echoed back (`Math.max(1, handNumber)`),
+    // and `next.heroCards` can transiently drop to 0 on a blurred/transition frame (blink!) or misread 1 frame (`6c 6h` -> `6s 6d`)!
+    if (next.source === 'simulator' && next.handNumber !== prev.handNumber && next.handNumber > 0) return true;
     if (prev.boardCards.length >= 3 && next.boardCards.length === 0) return true;
 
     const prevHeroKey = prev.heroCards.map(cardKey).sort().join(',');
     const nextHeroKey = next.heroCards.map(cardKey).sort().join(',');
-    // Only treat Hero cards changing as a new hand when ALL Hero cards are genuinely replaced AND we are preflop (board empty),
-    // OR if board length jumped back to 0, preventing a single-card OCR correction mid-hand from resetting the hand counter!
+    const absentElapsedMs = this.heroAbsentSince > 0 ? next.timestamp - this.heroAbsentSince : 0;
+    const genuinelyAbsent = this.heroAbsentFrames >= 3 || absentElapsedMs >= 400;
+
+    // If Dealer puck moved AND we are NOT holding the exact same 2 cards (already guarded above in processSnapshot):
+    // Require either 2 readable Hero cards OR genuine absence, never a single-frame empty-table flicker!
+    if (next.dealerSeat !== prev.dealerSeat && (next.heroCards.length === 2 || genuinelyAbsent)) {
+      return true;
+    }
+
+    // Only treat Hero cards changing as a new hand when ALL Hero cards are genuinely replaced preflop (0 shared cards)
+    // AND NOT just a suit flip on the SAME rank pair (e.g. 6c6h -> 6s6d)!
     if (prevHeroKey && nextHeroKey && prevHeroKey !== nextHeroKey && next.boardCards.length === 0) {
       const prevSet = new Set(prev.heroCards.map(cardKey));
       const sharedCount = next.heroCards.filter((c) => prevSet.has(cardKey(c))).length;
-      if (sharedCount === 0) return true;
+      const prevRanks = prev.heroCards.map((c) => c.rank).sort().join('');
+      const nextRanks = next.heroCards.map((c) => c.rank).sort().join('');
+      if (sharedCount === 0 && prevRanks !== nextRanks) return true;
     }
-    // New hand also begins if Hero previously had 0 cards (folded / hand ended) and 2 new hole cards are now dealt
-    if (prev.heroCards.length === 0 && next.heroCards.length === 2 && this.heroFoldedCurrentHand) return true;
-    // Or if pot dropped sharply preflop with 2 Hero cards dealt
-    if (next.boardCards.length === 0 && prev.pot > next.bigBlind * 4 && next.pot > 0 && next.pot <= next.bigBlind * 2 && next.heroCards.length === 2 && prev.heroCards.length < 2) {
+    // New hand also begins ONLY if Hero was genuinely absent (>= 3 scans OR >= 400ms, never a 1-frame 80ms blink!)
+    // AND now 2 cards are dealt that differ in rank from the previous hand (or dealer moved)!
+    if (prev.heroCards.length === 0 && next.heroCards.length === 2 && this.heroFoldedCurrentHand) {
+      const nextRanks = next.heroCards.map((c) => c.rank).sort().join('');
+      const ranksChanged = !this.lastRealDealKey || nextRanks !== this.lastRealDealKey;
+      const dealerMoved = this.lastDealerForHand >= 0 && next.dealerSeat !== this.lastDealerForHand;
+      if (genuinelyAbsent && (ranksChanged || dealerMoved)) return true;
+    }
+    // Or if pot dropped sharply preflop with 2 Hero cards dealt after genuine absence
+    if (
+      next.boardCards.length === 0 &&
+      prev.pot > next.bigBlind * 4 &&
+      next.pot > 0 &&
+      next.pot <= next.bigBlind * 2 &&
+      next.heroCards.length === 2 &&
+      prev.heroCards.length < 2 &&
+      genuinelyAbsent
+    ) {
       return true;
     }
 
@@ -173,8 +208,29 @@ export class HandStateMachine {
     const nextStreet = this.detectStreet(normalizedSnapshot.boardCards.length);
     snapshot = normalizedSnapshot;
 
-    // Detect if Hero just folded (Hero previously had 2 hole cards, now has 0 hole cards -> hand finished for Hero)
-    if (!newHand && this.prevSnapshot && this.prevSnapshot.heroCards.length === 2 && snapshot.heroCards.length === 0) {
+    if (snapshot.heroCards.length === 0) {
+      if (this.heroAbsentFrames === 0) this.heroAbsentSince = snapshot.timestamp;
+      this.heroAbsentFrames += 1;
+    } else {
+      this.heroAbsentFrames = 0;
+      this.heroAbsentSince = 0;
+      if (snapshot.heroCards.length === 2) {
+        this.lastRealDealKey = snapshot.heroCards.map((c) => c.rank).sort().join('');
+        this.lastDealerForHand = snapshot.dealerSeat;
+      }
+    }
+
+    const absentElapsedMsNow = this.heroAbsentSince > 0 ? snapshot.timestamp - this.heroAbsentSince : 0;
+    const foldedElapsed = this.heroAbsentFrames >= 3 || (this.prevSnapshot !== null && this.prevSnapshot.heroCards.length === 2 && snapshot.heroCards.length === 0 && (snapshot.timestamp - this.prevSnapshot.timestamp >= 400 || absentElapsedMsNow >= 400));
+
+    // Detect if Hero just folded (require either >=3 absent frames OR >=400ms since last 2-card frame so 80ms frame blinks never fold Hero!)
+    if (
+      !newHand &&
+      this.prevSnapshot &&
+      snapshot.heroCards.length === 0 &&
+      foldedElapsed &&
+      this.handCycleStage === 'in_hand'
+    ) {
       this.heroFoldedCurrentHand = true;
       this.handCycleStage = 'folded';
       const heroSeat = snapshot.seats.find((s) => s.isHero);
@@ -186,6 +242,8 @@ export class HandStateMachine {
 
     if (newHand) {
       this.heroFoldedCurrentHand = false;
+      this.heroAbsentFrames = 0;
+      this.heroAbsentSince = 0;
       this.handCycleStage = snapshot.heroCards.length === 2 ? 'in_hand' : 'waiting_deal';
       // Archive previous hand if it had actions or cards
       if (this.prevSnapshot && (this.currentActions.length > 0 || this.prevSnapshot.heroCards.length === 2)) {

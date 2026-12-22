@@ -164,14 +164,23 @@ export function App() {
     const nextAction = result.advice.action;
     // When Hero's turn just arrived (`nextSnap.actionBar?.hasTurn` or `immediateAdvice`), update advice immediately without 2-frame lag!
     const isHeroTurnNow = Boolean(nextSnap.actionBar?.hasTurn);
+    // Require 2 consecutive scans before flipping advice EVEN during Hero turn unless cards/street changed,
+    // so a single-frame bet/call flicker never makes the recommendation wobble back and forth!
     if (
       immediateAdvice ||
-      isHeroTurnNow ||
       nextSnap.source !== 'screen' ||
       nextSnap.heroCards.length < 2 ||
       prevHold.sig !== cardsSig ||
       prevHold.publishedAction === nextAction
     ) {
+      stableAdviceHoldRef.current = {
+        sig: cardsSig,
+        publishedAction: nextAction,
+        pendingAction: nextAction,
+        pendingCount: 0,
+      };
+      setAdvice(result.advice);
+    } else if (isHeroTurnNow && prevHold.publishedAction === 'WAIT') {
       stableAdviceHoldRef.current = {
         sig: cardsSig,
         publishedAction: nextAction,
@@ -655,7 +664,7 @@ export function App() {
             };
           }
           setDealerSeat(finalIncoming.dealerSeat);
-          ingestSnapshot(finalIncoming, true);
+          ingestSnapshot(finalIncoming);
           const heroTxt = finalIncoming.heroCards.map((c) => c.rank + c.suit).join(' ') || '-';
           const boardTxt = finalIncoming.boardCards.map((c) => c.rank + c.suit).join(' ') || '-';
           setStatusMessage(
