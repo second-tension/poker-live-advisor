@@ -2,10 +2,10 @@
 Poker Live Advisor — Local Vision Agent (Windows 11 / 2-color PokerStars)
 
 Captures a chosen screen/window losslessly via `mss` + OpenCV (NO WebRTC compression, NO Tesseract),
-reads Hero cards, Board cards, Dealer button, Pot, Seat Bets, Active Seats, and Action Bar,
-and streams clean `TableSnapshot` JSON messages over WebSocket (`ws://127.0.0.1:8765`).
+auto-detects the PokerStars green/blue/red felt oval AND dynamically locates Hero cards, Board cards,
+Dealer button, Pot, Seat Bets, and Action Bar — matching the exact geometry of `autoLayoutDetector.ts`.
 
-Intended for offline replay/video analysis, testing, and study workflows.
+Streams clean `TableSnapshot` JSON messages over WebSocket (`ws://127.0.0.1:8765`).
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import re
 import time
 from pathlib import Path
@@ -38,39 +37,6 @@ except Exception:  # pragma: no cover
 RANKS = ["A", "K", "Q", "J", "T", "9", "8", "7", "6", "5", "4", "3", "2"]
 SUITS = ["s", "h", "d", "c"]
 POSITIONS_6MAX = ["BTN", "SB", "BB", "UTG", "MP", "CO"]
-
-# Normalized 6-max PokerStars ROIs matching src/vision/roiPresets.ts (x, y, w, h)
-DEFAULT_ROIS: Dict[str, Tuple[float, float, float, float]] = {
-    "hero_1": (0.433, 0.678, 0.044, 0.105),
-    "hero_2": (0.478, 0.675, 0.056, 0.105),
-    "board_1": (0.312, 0.376, 0.068, 0.125),
-    "board_2": (0.386, 0.376, 0.068, 0.125),
-    "board_3": (0.460, 0.376, 0.068, 0.125),
-    "board_4": (0.534, 0.376, 0.068, 0.125),
-    "board_5": (0.608, 0.376, 0.068, 0.125),
-    "pot": (0.425, 0.305, 0.155, 0.068),
-    "seat_0_bet": (0.465, 0.600, 0.110, 0.055),
-    "seat_1_bet": (0.215, 0.545, 0.110, 0.055),
-    "seat_2_bet": (0.210, 0.335, 0.110, 0.055),
-    "seat_3_bet": (0.465, 0.250, 0.110, 0.055),
-    "seat_4_bet": (0.665, 0.335, 0.110, 0.055),
-    "seat_5_bet": (0.655, 0.545, 0.110, 0.055),
-    "seat_0_stack": (0.440, 0.788, 0.130, 0.050),
-    "seat_1_stack": (0.050, 0.595, 0.130, 0.050),
-    "seat_2_stack": (0.050, 0.250, 0.130, 0.050),
-    "seat_3_stack": (0.440, 0.145, 0.130, 0.050),
-    "seat_4_stack": (0.815, 0.250, 0.130, 0.050),
-    "seat_5_stack": (0.815, 0.595, 0.130, 0.050),
-}
-
-DEALER_ANCHORS = [
-    (0.425, 0.675),  # seat 0 (Hero)
-    (0.245, 0.580),  # seat 1
-    (0.245, 0.315),  # seat 2
-    (0.455, 0.235),  # seat 3
-    (0.755, 0.315),  # seat 4
-    (0.755, 0.580),  # seat 5
-]
 
 
 class TemplateBank:
@@ -160,51 +126,188 @@ class TemplateBank:
         return best_rank, best_score
 
 
-def detect_table_bounds(bgr: np.ndarray) -> Tuple[float, float, float, float, float]:
-    """Detects green felt bounding box in normalized 0..1 coords -> (fx, fy, fw, fh, confidence)."""
-    h, w = bgr.shape[:2]
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    # Green / teal PokerStars felt
-    mask = cv2.inRange(hsv, (35, 35, 35), (95, 255, 210))
-    ratio = float(np.count_nonzero(mask)) / max(1, h * w)
-    if ratio < 0.08:
-        return 0.0, 0.0, 1.0, 1.0, 0.3
+def detect_felt_bounds(bgr: np.ndarray) -> Tuple[float, float, float, float, float]:
+    """
+    Matches `detectTableBounds` in src/vision/autoLayoutDetector.ts:
+    Finds the single largest contiguous green/blue/red felt oval in normalized 0..1 coords.
+    Returns (feltX, feltY, feltW, feltH, confidence).
+    """
+    small = cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA)
+    b = small[:, :, 0].astype(np.int16)
+    g = small[:, :, 1].astype(np.int16)
+    r = small[:, :, 2].astype(np.int16)
 
-    kernel = np.ones((9, 9), np.uint8)
-    cleaned = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-    ys, xs = np.where(cleaned > 0)
-    if len(xs) == 0:
-        return 0.0, 0.0, 1.0, 1.0, 0.3
+    is_green = (g > r + 10) & (g > b + 6) & (g >= 38) & (g <= 210) & (r < 110)
+    is_blue = (b > r + 14) & (b >= 45) & (g < 175)
+    is_red = (r > g + 16) & (r > b + 14) & (r >= 48) & (r <= 195)
+    mask = (is_green | is_blue | is_red).astype(np.uint8) * 255
 
-    x0, x1 = np.percentile(xs, [2, 98])
-    y0, y1 = np.percentile(ys, [2, 98])
-    fx = max(0.0, (x0 - w * 0.04) / w)
-    fy = max(0.0, (y0 - h * 0.04) / h)
-    fw = min(1.0 - fx, (x1 - x0 + w * 0.08) / w)
-    fh = min(1.0 - fy, (y1 - y0 + h * 0.08) / h)
-    return fx, fy, fw, fh, min(0.99, 0.6 + ratio)
+    kernel = np.ones((3, 3), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if num_labels <= 1:
+        return 0.08, 0.14, 0.84, 0.72, 0.2
+
+    best_idx = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    area = int(stats[best_idx, cv2.CC_STAT_AREA])
+    if area < 160 * 90 * 0.04:
+        return 0.08, 0.14, 0.84, 0.72, 0.2
+
+    fx = float(stats[best_idx, cv2.CC_STAT_LEFT]) / 160.0
+    fy = float(stats[best_idx, cv2.CC_STAT_TOP]) / 90.0
+    fw = float(stats[best_idx, cv2.CC_STAT_WIDTH]) / 160.0
+    fh = float(stats[best_idx, cv2.CC_STAT_HEIGHT]) / 90.0
+    if fw < 0.25 or fh < 0.20:
+        return 0.08, 0.14, 0.84, 0.72, 0.2
+
+    return fx, fy, fw, fh, min(0.99, 0.72 + area / (160.0 * 90.0))
 
 
-def crop_norm(bgr: np.ndarray, roi: Tuple[float, float, float, float], bounds: Tuple[float, float, float, float]) -> np.ndarray:
-    h, w = bgr.shape[:2]
-    fx, fy, fw, fh = bounds
-    rx, ry, rw, rh = roi
-    x0 = max(0, int((fx + rx * fw) * w))
-    y0 = max(0, int((fy + ry * fh) * h))
-    x1 = min(w, int((fx + (rx + rw) * fw) * w))
-    y1 = min(h, int((fy + (ry + rh) * fh) * h))
+def crop_abs_norm(bgr: np.ndarray, x: float, y: float, w: float, h: float) -> np.ndarray:
+    ih, iw = bgr.shape[:2]
+    x0 = max(0, int(x * iw))
+    y0 = max(0, int(y * ih))
+    x1 = min(iw, int((x + w) * iw))
+    y1 = min(ih, int((y + h) * ih))
     if x1 <= x0 + 2 or y1 <= y0 + 2:
         return np.empty((0, 0, 3), dtype=np.uint8)
     return bgr[y0:y1, x0:x1]
 
 
+def find_card_rects_in_zone(
+    bgr: np.ndarray, zx: float, zy: float, zw: float, zh: float
+) -> List[Tuple[float, float, float, float, int]]:
+    zone = crop_abs_norm(bgr, zx, zy, zw, zh)
+    if zone.size == 0:
+        return []
+    dw, dh = 240, 140
+    small = cv2.resize(zone, (dw, dh), interpolation=cv2.INTER_AREA)
+    b = small[:, :, 0].astype(np.int16)
+    g = small[:, :, 1].astype(np.int16)
+    r = small[:, :, 2].astype(np.int16)
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    mask = ((lum > 180) & (sat < 45)).astype(np.uint8) * 255
+
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    rects: List[Tuple[float, float, float, float, int]] = []
+    for lbl in range(1, num_labels):
+        rx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        ry = int(stats[lbl, cv2.CC_STAT_TOP])
+        rw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        rh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        fill = area / max(1, rw * rh)
+        if area >= 40 and rw >= 5 and rh >= 18 and rh <= dh * 0.92 and rw <= dw * 0.55 and fill >= 0.42:
+            rects.append((
+                zx + (rx / dw) * zw,
+                zy + (ry / dh) * zh,
+                (rw / dw) * zw,
+                (rh / dh) * zh,
+                area,
+            ))
+    rects.sort(key=lambda item: item[0])
+    return rects
+
+
+def detect_hero_card_boxes(
+    bgr: np.ndarray, felt: Tuple[float, float, float, float]
+) -> List[Tuple[float, float, float, float, bool]]:
+    fx, fy, fw, fh = felt
+    zx = fx + fw * 0.24
+    zy = fy + fh * 0.62
+    zw = fw * 0.34
+    zh = min(1.0 - zy, fh * 0.42)
+    rects = [
+        rc for rc in find_card_rects_in_zone(bgr, zx, zy, zw, zh)
+        if rc[3] >= fh * 0.07 and fw * 0.008 <= rc[2] <= fw * 0.35
+    ]
+    if not rects:
+        return []
+
+    ih, iw = bgr.shape[:2]
+    px_aspect = iw / max(1, ih)
+    largest = max(rects, key=lambda r: r[4])
+    cluster = [
+        rc for rc in rects
+        if (rc[1] + rc[3]) >= largest[1] - largest[3] * 0.35
+        and rc[1] <= (largest[1] + largest[3]) + largest[3] * 0.35
+        and rc[0] >= largest[0] - (largest[3] * 1.4) / px_aspect
+        and (rc[0] + rc[2]) <= (largest[0] + largest[2]) + (largest[3] * 1.4) / px_aspect
+    ]
+    ux0 = min(c[0] for c in cluster)
+    uy0 = min(c[1] for c in cluster)
+    ux1 = max(c[0] + c[2] for c in cluster)
+    uy1 = max(c[1] + c[3] for c in cluster)
+    uw = ux1 - ux0
+    uh = uy1 - uy0
+    uw_px = uw * px_aspect
+
+    if uw_px >= uh * 0.78:
+        right_card = next(
+            (c for c in cluster if ux0 + uw * 0.14 <= c[0] <= ux0 + uw * 0.48 and c[3] >= uh * 0.65 and c[4] >= largest[4] * 0.30),
+            None,
+        )
+        if right_card is not None:
+            c2_x = right_card[0]
+            h1_box = (max(0.0, ux0 - 0.004), max(0.0, uy0 - 0.008), max(0.016, c2_x - ux0 + 0.002), uh + 0.012, True)
+            h2_box = (c2_x, max(0.0, right_card[1] - 0.004), max(0.028, right_card[2] + 0.004), right_card[3] + 0.008, False)
+            return [h1_box, h2_box]
+        split_x = ux0 + uw * max(0.24, min(0.38, (uh * 0.30) / max(0.001, uw_px)))
+        h1_box = (max(0.0, ux0 - 0.004), max(0.0, uy0 - 0.008), max(0.016, split_x - ux0 + 0.004), uh + 0.012, True)
+        h2_box = (split_x, max(0.0, uy0 - 0.004), max(0.028, ux1 - split_x + 0.004), uh + 0.008, False)
+        return [h1_box, h2_box]
+
+    if uw_px >= uh * 0.45 and uh >= fh * 0.12:
+        left_strip_w = (uh * 0.34) / px_aspect
+        c1_x = max(0.0, ux0 - left_strip_w)
+        h1_box = (c1_x, max(0.0, uy0 - 0.010), max(0.018, ux0 - c1_x + 0.002), uh + 0.012, True)
+        h2_box = (max(0.0, ux0 - 0.004), max(0.0, uy0 - 0.006), max(0.036, uw + 0.008), uh + 0.008, False)
+        return [h1_box, h2_box]
+
+    return []
+
+
+def detect_board_card_boxes(
+    bgr: np.ndarray, felt: Tuple[float, float, float, float]
+) -> List[Tuple[float, float, float, float]]:
+    fx, fy, fw, fh = felt
+    zx = fx + fw * 0.18
+    zy = fy + fh * 0.30
+    zw = fw * 0.64
+    zh = fh * 0.36
+    rects = [
+        rc for rc in find_card_rects_in_zone(bgr, zx, zy, zw, zh)
+        if fw * 0.035 <= rc[2] <= fw * 0.55 and rc[3] >= fh * 0.09
+    ]
+    ih, iw = bgr.shape[:2]
+    px_aspect = iw / max(1, ih)
+    expanded: List[Tuple[float, float, float, float]] = []
+    for x, y, w, h, _ in rects:
+        w_px = w * px_aspect
+        approx_w = (h * 0.70) / px_aspect
+        est = round(w / max(0.02, approx_w))
+        if 2 <= est <= 5 and w_px > h * 1.15:
+            slice_w = w / est
+            for k in range(est):
+                expanded.append((x + slice_w * k, y, slice_w, h))
+        else:
+            expanded.append((x, y, w, h))
+    expanded.sort(key=lambda r: r[0])
+    return expanded[:5]
+
+
 def has_card_face(card_bgr: np.ndarray) -> bool:
     if card_bgr.size == 0:
         return False
-    hsv = cv2.cvtColor(card_bgr, cv2.COLOR_BGR2HSV)
-    # White card face: low saturation, high value
-    white_mask = (hsv[:, :, 1] < 48) & (hsv[:, :, 2] > 185)
-    return float(np.count_nonzero(white_mask)) / max(1, card_bgr.shape[0] * card_bgr.shape[1]) > 0.24
+    b = card_bgr[:, :, 0].astype(np.int16)
+    g = card_bgr[:, :, 1].astype(np.int16)
+    r = card_bgr[:, :, 2].astype(np.int16)
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    white_px = np.count_nonzero((lum > 180) & (sat < 46))
+    return white_px / max(1, card_bgr.shape[0] * card_bgr.shape[1]) > 0.22
 
 
 def classify_2color_suit(corner_bgr: np.ndarray, pip_mask: Optional[np.ndarray]) -> str:
@@ -326,38 +429,41 @@ def parse_eur(text: str) -> Optional[float]:
         return None
 
 
-def detect_dealer_seat(bgr: np.ndarray, bounds: Tuple[float, float, float, float]) -> int:
-    h, w = bgr.shape[:2]
-    fx, fy, fw, fh = bounds
+def detect_dealer_seat(bgr: np.ndarray, felt: Tuple[float, float, float, float]) -> int:
+    fx, fy, fw, fh = felt
+    small = cv2.resize(bgr, (180, 100), interpolation=cv2.INTER_AREA)
+    zones = [
+        (0, fx + fw * 0.56, fy + fh * 0.70, fw * 0.14, fh * 0.22),
+        (1, fx + fw * 0.14, fy + fh * 0.58, fw * 0.15, fh * 0.20),
+        (2, fx + fw * 0.14, fy + fh * 0.24, fw * 0.15, fh * 0.20),
+        (3, fx + fw * 0.28, max(0.0, fy - fh * 0.08), fw * 0.20, fh * 0.24),
+        (4, fx + fw * 0.72, max(0.0, fy - fh * 0.04), fw * 0.20, fh * 0.26),
+        (5, fx + fw * 0.68, fy + fh * 0.52, fw * 0.16, fh * 0.22),
+    ]
     best_seat = 0
-    best_score = -1.0
-
-    for idx, (ax, ay) in enumerate(DEALER_ANCHORS):
-        cx = int((fx + ax * fw) * w)
-        cy = int((fy + ay * fh) * h)
-        rad = max(12, int(min(fw * w, fh * h) * 0.045))
-        patch = bgr[max(0, cy - rad) : min(h, cy + rad), max(0, cx - rad) : min(w, cx + rad)]
+    best_score = 0.0
+    for seat, zx, zy, zw, zh in zones:
+        x0 = max(0, int(zx * 180))
+        y0 = max(0, int(zy * 100))
+        x1 = min(180, int((zx + zw) * 180))
+        y1 = min(100, int((zy + zh) * 100))
+        patch = small[y0:y1, x0:x1]
         if patch.size == 0:
             continue
         b, g, r = cv2.split(patch)
-        # Pure PokerStars crimson Dealer puck (g < 105 excludes yellow/orange timer glow!)
-        crimson = np.count_nonzero((r >= 150) & (g < 105) & (b < 110) & (r.astype(int) - g.astype(int) >= 65))
-        white = np.count_nonzero((r > 210) & (g > 210) & (b > 210))
-        score = float(crimson + min(crimson, white) * 0.5)
-        if crimson >= 12 and white >= 5 and score > best_score:
-            best_score = score
-            best_seat = idx
+        crimson = np.count_nonzero((r >= 135) & (r.astype(int) - g.astype(int) > 55) & (r.astype(int) - b.astype(int) > 55) & (g < 105))
+        white = np.count_nonzero((r > 205) & (g > 205) & (b > 205))
+        if 2 <= crimson <= 18 and 2 <= white <= 24:
+            score = crimson * 3.0 + white
+            if score > best_score:
+                best_score = score
+                best_seat = seat
     return best_seat
 
 
-def read_action_bar(bgr: np.ndarray, bounds: Tuple[float, float, float, float], ocr_engine: Any) -> Dict[str, Any]:
-    h, w = bgr.shape[:2]
-    fx, fy, fw, fh = bounds
-    x0 = max(0, int((fx - fw * 0.08) * w))
-    y0 = max(0, int((fy + fh * 0.88) * h))
-    x1 = min(w, int((fx + fw * 0.96) * w))
-    y1 = min(h, int(min(1.0, fy + fh * 1.18) * h))
-    zone = bgr[y0:y1, x0:x1]
+def read_action_bar(bgr: np.ndarray, felt: Tuple[float, float, float, float], ocr_engine: Any) -> Dict[str, Any]:
+    fx, fy, fw, fh = felt
+    zone = crop_abs_norm(bgr, max(0.0, fx - fw * 0.06), min(0.95, fy + fh * 0.88), min(1.0, fw * 1.12), min(0.30, fh * 0.34))
     if zone.size == 0:
         return {"hasTurn": False, "isBlack": True, "canFold": False, "canCheck": False, "callAmount": None, "betAction": None, "betAmount": None, "labels": []}
 
@@ -419,6 +525,8 @@ class LocalVisionPipeline:
         self.cached_pot: float = round(args.sb + args.bb, 2)
         self.cached_stacks: List[float] = [round(args.bb * 100, 2)] * 6
         self.cached_bets: List[float] = [0.0] * 6
+        self.last_felt: Tuple[float, float, float, float, float] = (0.08, 0.14, 0.84, 0.72, 0.2)
+        self.last_heartbeat_at = 0.0
 
     def _select_capture_region(self, sct: mss.mss) -> Dict[str, int]:
         if self.args.window_title and gw is not None:
@@ -443,52 +551,72 @@ class LocalVisionPipeline:
 
     def process_frame(self, bgr: np.ndarray) -> Optional[Dict[str, Any]]:
         t0 = time.perf_counter()
-        fx, fy, fw, fh, conf = detect_table_bounds(bgr)
-        bounds = (fx, fy, fw, fh)
+        fx, fy, fw, fh, conf = detect_felt_bounds(bgr)
+        if conf >= 0.7:
+            self.last_felt = (fx, fy, fw, fh, conf)
+        else:
+            fx, fy, fw, fh, conf = self.last_felt
+        felt = (fx, fy, fw, fh)
 
-        # Hero-only Gate: check Hero cards BEFORE doing any board/pot/bet OCR!
-        h1_crop = crop_norm(bgr, DEFAULT_ROIS["hero_1"], bounds)
-        h2_crop = crop_norm(bgr, DEFAULT_ROIS["hero_2"], bounds)
-        if not has_card_face(h1_crop) and not has_card_face(h2_crop):
-            if self.last_hero_sig == "":
-                return None
-            self.last_hero_sig = ""
-            self.cached_bets = [0.0] * 6
-            return self._build_snapshot([], [], self.last_dealer, {"hasTurn": False, "isBlack": True, "canFold": False, "canCheck": False, "callAmount": None, "betAction": None, "betAmount": None, "labels": []}, t0)
+        hero_boxes = detect_hero_card_boxes(bgr, felt) if conf >= 0.7 else []
+        if not hero_boxes:
+            now = time.time()
+            if self.last_hero_sig != "" or now - self.last_heartbeat_at >= 1.5:
+                self.last_hero_sig = ""
+                self.cached_bets = [0.0] * 6
+                self.last_heartbeat_at = now
+                return self._build_snapshot(
+                    [],
+                    [],
+                    self.last_dealer,
+                    {"hasTurn": False, "isBlack": True, "canFold": False, "canCheck": False, "callAmount": None, "betAction": None, "betAmount": None, "labels": []},
+                    t0,
+                    conf,
+                )
+            return None
 
-        h1 = read_card_bgr(h1_crop, self.bank, self.ocr, is_hero_left=True)
-        h2 = read_card_bgr(h2_crop, self.bank, self.ocr, is_hero_left=False)
-        hero_cards = [c for c in (h1, h2) if c is not None]
+        hero_cards: List[Dict[str, str]] = []
+        for hx, hy, hw, hh, is_left in hero_boxes:
+            hcrop = crop_abs_norm(bgr, hx, hy, hw, hh)
+            card = read_card_bgr(hcrop, self.bank, self.ocr, is_hero_left=is_left)
+            if card is not None:
+                hero_cards.append(card)
+
         hero_sig = ",".join(f"{c['rank']}{c['suit']}" for c in hero_cards)
-
-        dealer_seat = detect_dealer_seat(bgr, bounds) if conf >= 0.6 else self.last_dealer
+        dealer_seat = detect_dealer_seat(bgr, felt) if conf >= 0.7 else self.last_dealer
         if len(hero_cards) == 2 and self.last_hero_sig == "":
             self.last_dealer = dealer_seat
         elif len(hero_cards) < 2:
             self.last_dealer = dealer_seat
 
         board_cards: List[Dict[str, str]] = []
-        for i in range(1, 6):
-            bcrop = crop_norm(bgr, DEFAULT_ROIS[f"board_{i}"], bounds)
-            if not has_card_face(bcrop):
-                break
+        for bx, by, bw, bh in detect_board_card_boxes(bgr, felt):
+            bcrop = crop_abs_norm(bgr, bx, by, bw, bh)
             bc = read_card_bgr(bcrop, self.bank, self.ocr, is_hero_left=False)
-            if bc is None:
-                break
-            board_cards.append(bc)
+            if bc is not None:
+                board_cards.append(bc)
 
-        action_bar = read_action_bar(bgr, bounds, self.ocr)
-        pot_val = self._read_amount(crop_norm(bgr, DEFAULT_ROIS["pot"], bounds))
-        if pot_val is not None:
-            self.cached_pot = pot_val
+        action_bar = read_action_bar(bgr, felt, self.ocr)
+        if self.ocr is not None:
+            pot_val = self._read_amount(crop_abs_norm(bgr, fx + fw * 0.36, fy + fh * 0.24, fw * 0.28, fh * 0.12))
+            if pot_val is not None:
+                self.cached_pot = pot_val
 
-        for s in range(6):
-            bet_val = self._read_amount(crop_norm(bgr, DEFAULT_ROIS[f"seat_{s}_bet"], bounds))
-            if bet_val is not None:
-                self.cached_bets[s] = bet_val
+            bet_zones = [
+                (0, fx + fw * 0.38, fy + fh * 0.66, fw * 0.24, fh * 0.18),
+                (1, fx + fw * 0.12, fy + fh * 0.52, fw * 0.23, fh * 0.17),
+                (2, fx + fw * 0.14, fy + fh * 0.28, fw * 0.21, fh * 0.14),
+                (3, fx + fw * 0.39, fy + fh * 0.08, fw * 0.20, fh * 0.13),
+                (4, fx + fw * 0.63, fy + fh * 0.28, fw * 0.20, fh * 0.14),
+                (5, fx + fw * 0.62, fy + fh * 0.56, fw * 0.22, fh * 0.22),
+            ]
+            for s, bzx, bzy, bzw, bzh in bet_zones:
+                bet_val = self._read_amount(crop_abs_norm(bgr, bzx, bzy, bzw, bzh))
+                if bet_val is not None:
+                    self.cached_bets[s] = bet_val
 
         self.last_hero_sig = hero_sig
-        snap = self._build_snapshot(hero_cards, board_cards, self.last_dealer, action_bar, t0)
+        snap = self._build_snapshot(hero_cards, board_cards, self.last_dealer, action_bar, t0, conf)
         sig = json.dumps({
             "h": hero_cards,
             "b": board_cards,
@@ -497,9 +625,11 @@ class LocalVisionPipeline:
             "bets": self.cached_bets,
             "ab": action_bar,
         }, sort_keys=True)
-        if sig == self.last_snapshot_sig:
+        now = time.time()
+        if sig == self.last_snapshot_sig and now - self.last_heartbeat_at < 1.5:
             return None
         self.last_snapshot_sig = sig
+        self.last_heartbeat_at = now
         return snap
 
     def _build_snapshot(
@@ -509,6 +639,7 @@ class LocalVisionPipeline:
         dealer_seat: int,
         action_bar: Dict[str, Any],
         t0: float,
+        table_conf: float,
     ) -> Dict[str, Any]:
         seats = []
         for i in range(6):
@@ -529,6 +660,7 @@ class LocalVisionPipeline:
         return {
             "type": "table_snapshot",
             "latencyMs": latency_ms,
+            "tableConf": round(table_conf, 2),
             "snapshot": {
                 "timestamp": int(time.time() * 1000),
                 "handNumber": self.hand_number,
@@ -559,7 +691,7 @@ async def serve(args: argparse.Namespace) -> None:
             print(f"[WS] Client disconnected ({len(clients)} total)")
 
     async with websockets.serve(ws_handler, args.host, args.port):
-        print(f"[Agent] WebSocket listening on ws://{args.host}:{args.port} (monitor={args.monitor}, window={args.window_title or 'full'})")
+        print(f"[Agent] WebSocket listening on ws://{args.host}:{args.port} (monitor={args.monitor}, window={args.window_title or 'full'}, ocr={'ON' if pipeline.ocr else 'OFF'})")
         with mss.mss() as sct:
             interval = max(0.03, args.interval_ms / 1000.0)
             while True:

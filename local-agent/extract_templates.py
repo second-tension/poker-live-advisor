@@ -15,7 +15,17 @@ from typing import List
 import cv2
 import numpy as np
 
-from vision_agent import DEFAULT_ROIS, crop_norm, detect_table_bounds, has_card_face
+from vision_agent import crop_abs_norm, detect_felt_bounds, has_card_face
+
+DEFAULT_ROIS = {
+    "hero_1": (0.433, 0.678, 0.044, 0.105),
+    "hero_2": (0.478, 0.675, 0.056, 0.105),
+    "board_1": (0.312, 0.376, 0.068, 0.125),
+    "board_2": (0.386, 0.376, 0.068, 0.125),
+    "board_3": (0.460, 0.376, 0.068, 0.125),
+    "board_4": (0.534, 0.376, 0.068, 0.125),
+    "board_5": (0.608, 0.376, 0.068, 0.125),
+}
 
 
 def extract_rank_crop(card_bgr: np.ndarray, is_hero_left: bool = False) -> np.ndarray | None:
@@ -67,8 +77,7 @@ def main() -> None:
     if bgr is None:
         raise SystemExit(f"Could not read image: {args.image}")
 
-    fx, fy, fw, fh, _ = detect_table_bounds(bgr)
-    bounds = (fx, fy, fw, fh)
+    fx, fy, fw, fh, _ = detect_felt_bounds(bgr)
     out_dir = Path(__file__).resolve().parent / "templates" / "ranks"
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -78,7 +87,8 @@ def main() -> None:
             if rank == "10":
                 rank = "T"
             roi_key = f"{prefix}_{i + 1}"
-            crop = crop_norm(bgr, DEFAULT_ROIS[roi_key], bounds)
+            rx, ry, rw, rh = DEFAULT_ROIS[roi_key]
+            crop = crop_abs_norm(bgr, fx + rx * fw, fy + ry * fh, rw * fw, rh * fh)
             glyph = extract_rank_crop(crop, is_hero_left=(roi_key == "hero_1"))
             if glyph is not None:
                 dest = out_dir / f"{rank}_{roi_key}.png"
