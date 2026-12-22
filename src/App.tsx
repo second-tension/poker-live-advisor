@@ -26,12 +26,15 @@ import {
   RotateCcw,
   Radio,
   Upload,
+  Cpu,
 } from 'lucide-react';
 
 export const ROI_STORAGE_KEY = 'poker_live_advisor_rois_v9';
 
 export function App() {
   const [isRecording, setIsRecording] = useState(false);
+  const [localAgentActive, setLocalAgentActive] = useState(false);
+  const [localAgentConnected, setLocalAgentConnected] = useState(false);
   const [hasStream, setHasStream] = useState(false);
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(false);
   const [fourColorDeck, setFourColorDeck] = useState(false);
@@ -550,9 +553,9 @@ export function App() {
     }
   }, [hasStream]);
 
-  // Live Turbo polling loop (250ms)
+  // Live Turbo polling loop (browser fallback; paused when Local Agent WS is active)
   useEffect(() => {
-    if (!isRecording) return;
+    if (!isRecording || localAgentActive) return;
 
     let cancelled = false;
     let timerId: number | null = null;
@@ -573,7 +576,116 @@ export function App() {
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [isRecording, pollIntervalMs, runScreenScan]);
+  }, [isRecording, localAgentActive, pollIntervalMs, runScreenScan]);
+
+  // Local Python Vision Agent WebSocket bridge (ws://127.0.0.1:8765)
+  useEffect(() => {
+    if (!localAgentActive) {
+      setLocalAgentConnected(false);
+      return;
+    }
+
+    let closed = false;
+    let reconnectTimer: number | null = null;
+    let ws: WebSocket | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      try {
+        ws = new WebSocket('ws://127.0.0.1:8765');
+      } catch {
+        setStatusMessage('Impossibile aprire WebSocket locale (usa http://localhost:12000).');
+        return;
+      }
+
+      ws.onopen = () => {
+        if (closed) return;
+        setLocalAgentConnected(true);
+        setStatusMessage('Agente Locale connesso (OpenCV lossless · ws://127.0.0.1:8765).');
+      };
+
+      ws.onmessage = (event) => {
+        if (closed) return;
+        try {
+          const msg = JSON.parse(String(event.data)) as {
+            type?: string;
+            latencyMs?: number;
+            snapshot?: TableSnapshot;
+          };
+          if (msg.type !== 'table_snapshot' || !msg.snapshot) return;
+          if (typeof msg.latencyMs === 'number') {
+            setLastScanLatencyMs(Math.round(msg.latencyMs));
+          }
+          const incoming: TableSnapshot = {
+            ...msg.snapshot,
+            smallBlind,
+            bigBlind,
+          };
+          const ov = manualOverridesRef.current;
+          const hasOverrides = Object.keys(ov.hero).length > 0 || Object.keys(ov.board).length > 0;
+          let finalIncoming = incoming;
+          if (hasOverrides) {
+            const mergedHero: (Card | null)[] = [
+              incoming.heroCards[0] ?? null,
+              incoming.heroCards[1] ?? null,
+            ];
+            for (const [k, v] of Object.entries(ov.hero)) {
+              const idx = Number(k);
+              if (idx === 0 || idx === 1) mergedHero[idx] = v;
+            }
+            const mergedBoard: (Card | null)[] = [
+              incoming.boardCards[0] ?? null,
+              incoming.boardCards[1] ?? null,
+              incoming.boardCards[2] ?? null,
+              incoming.boardCards[3] ?? null,
+              incoming.boardCards[4] ?? null,
+            ];
+            for (const [k, v] of Object.entries(ov.board)) {
+              const idx = Number(k);
+              if (idx >= 0 && idx < 5) mergedBoard[idx] = v;
+            }
+            finalIncoming = {
+              ...incoming,
+              heroCards: mergedHero.filter((c): c is Card => Boolean(c)),
+              boardCards: mergedBoard.filter((c): c is Card => Boolean(c)),
+            };
+          }
+          setDealerSeat(finalIncoming.dealerSeat);
+          ingestSnapshot(finalIncoming, true);
+          const heroTxt = finalIncoming.heroCards.map((c) => c.rank + c.suit).join(' ') || '-';
+          const boardTxt = finalIncoming.boardCards.map((c) => c.rank + c.suit).join(' ') || '-';
+          setStatusMessage(
+            `Agente Locale · Hero: ${heroTxt} | Board: ${boardTxt} | Pot: €${incoming.pot.toFixed(2)} (${msg.latencyMs ?? 0}ms)`,
+          );
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onerror = () => {
+        if (!closed) {
+          setLocalAgentConnected(false);
+        }
+      };
+
+      ws.onclose = () => {
+        if (closed) return;
+        setLocalAgentConnected(false);
+        setStatusMessage('Agente Locale in attesa su ws://127.0.0.1:8765 (avvia python local-agent/vision_agent.py)...');
+        reconnectTimer = window.setTimeout(connect, 1500);
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
+      setLocalAgentConnected(false);
+    };
+  }, [localAgentActive, smallBlind, bigBlind, ingestSnapshot]);
 
   const handleManualCardUpdate = (newCard: Card | null) => {
     if (!cardPickerTarget) return;
@@ -814,6 +926,26 @@ export function App() {
                 e.currentTarget.value = '';
               }}
             />
+
+            <button
+              type="button"
+              onClick={() => setLocalAgentActive((v) => !v)}
+              className={`flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                localAgentActive
+                  ? localAgentConnected
+                    ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300'
+                    : 'bg-amber-500/20 border-amber-500/60 text-amber-300'
+                  : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+              }`}
+              title="Collega l'agente Python locale (ws://127.0.0.1:8765) per lettura lossless OpenCV"
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              {localAgentActive
+                ? localAgentConnected
+                  ? 'Agente ON'
+                  : 'Agente (attesa)'
+                : 'Agente Locale'}
+            </button>
 
             <button
               type="button"
