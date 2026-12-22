@@ -1,68 +1,40 @@
 @echo off
-setlocal
-title Poker Live Advisor - Avvio Automatico
 cd /d "%~dp0"
+echo Avvio Poker Live Advisor...
 
-echo ============================================
-echo  Poker Live Advisor - Avvio automatico
-echo ============================================
+if exist "node_modules" goto CHECK_PY
+echo [1/4] Installo pacchetti Web UI...
+call npm install
+if errorlevel 1 goto FAIL
 
-if not exist "node_modules" (
-  echo [1/4] Installo pacchetti Web UI (npm install)...
-  call npm install
-  if errorlevel 1 (
-    echo ERRORE: npm install fallito. Verifica che Node.js sia installato.
-    pause
-    exit /b 1
-  )
-)
+:CHECK_PY
+cd /d "%~dp0local-agent"
+if exist ".venv\Scripts\python.exe" goto CHECK_DEPS
+echo [2/4] Creo ambiente Python...
+py -3.12 -m venv .venv >nul 2>nul
+if errorlevel 1 python -m venv .venv
+if not exist ".venv\Scripts\python.exe" goto FAIL
 
-pushd local-agent
+:CHECK_DEPS
+.venv\Scripts\python.exe -c "import cv2, mss, websockets, numpy" >nul 2>nul
+if not errorlevel 1 goto RUN_ALL
+echo [3/4] Installo librerie Python...
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+if errorlevel 1 goto FAIL
 
-if not exist ".venv\Scripts\python.exe" (
-  echo [2/4] Creo ambiente Python locale...
-  py -3.12 -m venv .venv >nul 2>nul
-  if errorlevel 1 (
-    python -m venv .venv
-  )
-  if not exist ".venv\Scripts\python.exe" (
-    echo ERRORE: Python non trovato.
-    popd
-    pause
-    exit /b 1
-  )
-  echo [3/4] Installo librerie OpenCV / WebSocket...
-  call .venv\Scripts\python.exe -m pip install --upgrade pip >nul 2>nul
-  call .venv\Scripts\python.exe -m pip install -r requirements.txt
-  if errorlevel 1 (
-    echo ERRORE: pip install fallito.
-    popd
-    pause
-    exit /b 1
-  )
-) else (
-  echo [2/4] Verifico librerie Python...
-  call .venv\Scripts\python.exe -c "import cv2, mss, websockets, numpy" >nul 2>nul
-  if errorlevel 1 (
-    echo [3/4] Completo installazione librerie Python mancanti...
-    call .venv\Scripts\python.exe -m pip install -r requirements.txt
-    if errorlevel 1 (
-      echo ERRORE: pip install fallito.
-      popd
-      pause
-      exit /b 1
-    )
-  )
-)
-
-popd
-
-echo [4/4] Avvio Agente Visione + Web UI + Browser...
-start "Poker Vision Agent" cmd /k "cd /d "%~dp0local-agent" && .venv\Scripts\python.exe vision_agent.py"
-start "Poker Web UI" cmd /k "cd /d "%~dp0" && npm run dev"
-
+:RUN_ALL
+echo [4/4] Avvio Agente Visione, Web UI e Browser...
+start "Poker Vision Agent" cmd /k ".venv\Scripts\python.exe vision_agent.py"
+cd /d "%~dp0"
+start "Poker Web UI" cmd /k "npm run dev"
 timeout /t 3 /nobreak >nul
 start "" "http://localhost:12000"
-
-echo Tutto avviato! Clicca "Agente Locale" in alto nella pagina web.
+echo FATTO. Non chiudere le altre due finestre finche usi l'app.
 pause
+exit /b 0
+
+:FAIL
+echo.
+echo SI E' VERIFICATO UN ERRORE QUI SOPRA.
+pause
+exit /b 1
