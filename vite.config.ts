@@ -4,6 +4,7 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   base: './',
+  cacheDir: '.vite-cache',
   plugins: [react(), tailwindcss()],
   server: {
     host: '0.0.0.0',

@@ -7,6 +7,7 @@
     "dev": "vite --host 0.0.0.0 --port 12000",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 0.0.0.0 --port 12000",
+    "start": "vite build && vite preview --host 0.0.0.0 --port 12000",
     "test": "vitest run"
   },
   "dependencies": {

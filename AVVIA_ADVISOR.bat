@@ -27,8 +27,9 @@ echo [4/4] Avvio Agente Visione, Web UI e Browser...
 start "Poker Vision Agent" cmd /k ".venv\Scripts\python.exe vision_agent.py"
 cd /d "%~dp0"
 if exist "node_modules\.vite" rmdir /s /q "node_modules\.vite" >nul 2>nul
-start "Poker Web UI" cmd /k "npm run build && npm run preview"
-timeout /t 4 /nobreak >nul
+if not exist "dist\index.html" call npx vite build
+start "Poker Web UI" cmd /k "npx vite preview --host 0.0.0.0 --port 12000"
+timeout /t 3 /nobreak >nul
 start "" "http://localhost:12000"
 echo FATTO. Non chiudere le altre due finestre finche usi l'app.
 pause
