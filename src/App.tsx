@@ -610,6 +610,7 @@ export function App() {
           const msg = JSON.parse(String(event.data)) as {
             type?: string;
             latencyMs?: number;
+            tableConf?: number;
             snapshot?: TableSnapshot;
           };
           if (msg.type !== 'table_snapshot' || !msg.snapshot) return;
@@ -655,7 +656,7 @@ export function App() {
           const heroTxt = finalIncoming.heroCards.map((c) => c.rank + c.suit).join(' ') || '-';
           const boardTxt = finalIncoming.boardCards.map((c) => c.rank + c.suit).join(' ') || '-';
           setStatusMessage(
-            `Agente Locale · Hero: ${heroTxt} | Board: ${boardTxt} | Pot: €${incoming.pot.toFixed(2)} (${msg.latencyMs ?? 0}ms)`,
+            `Agente Locale · TableConf=${msg.tableConf ?? '-'} · Hero: ${heroTxt} | Board: ${boardTxt} | Pot: €${incoming.pot.toFixed(2)} (${msg.latencyMs ?? 0}ms)`,
           );
         } catch {
           // ignore malformed frames
