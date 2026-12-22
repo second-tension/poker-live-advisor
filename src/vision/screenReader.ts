@@ -366,12 +366,12 @@ export class ScreenTableReader {
     const orderedStacks = urgentCardsOrTurn
       ? []
       : options.forceFullScan
-        ? stackRois.slice(0, 2)
+        ? stackRois.slice(0, 1)
         : unreadStacks.length > 0
-          ? unreadStacks.slice(0, 2)
-          : stackRois.slice(0, 1);
+          ? unreadStacks.slice(0, 1)
+          : [];
     const runPotRead = Boolean(potRoi) && potShouldRead && (!heroMissingAndVisible || Boolean(options.forceFullScan));
-    const runSlowBadges = (heroMissingAndVisible || boardRoisToRead.length > 0) && !options.forceFullScan ? [] : changedActionBadges.slice(0, 3);
+    const runSlowBadges = (heroMissingAndVisible || boardRoisToRead.length > 0) && !options.forceFullScan ? [] : changedActionBadges.slice(0, 1);
     const betRoiMap = new Map<string, RoiBox>();
     const baseBetRois =
       boardJustChanged || dealerChanged

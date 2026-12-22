@@ -606,15 +606,20 @@ export function detectSuit(
 
   if (pipMask) {
     const fastSuit = matchSuitFast(pipMask.mask, pipMask.width, pipMask.box, colorFamily);
-    if (fastSuit && fastSuit.score >= 0.72) {
-      // Guard against Arial '♠' vs PokerStars '♣' false-positive when club clearly has a wide upper lobe & pinched waist
-      const shapeCheck = classifyPipShape(pipMask.mask, pipMask.width, pipMask.box, colorFamily);
-      if (colorFamily === 'black' && fastSuit.suit === 's' && shapeCheck === 'c' && fastSuit.score < 0.84) {
+    const shapeSuit = classifyPipShape(pipMask.mask, pipMask.width, pipMask.box, colorFamily);
+    if (colorFamily === 'red') {
+      // On PokerStars red pips, geometric pointed diamond vs clefted heart is more reliable than Arial Unicode ♥/♦ templates
+      // when fastSuit confidence is below 0.85!
+      if (fastSuit && fastSuit.score >= 0.85) return fastSuit.suit;
+      return shapeSuit;
+    }
+    if (fastSuit && fastSuit.score >= 0.78) {
+      if (fastSuit.suit === 's' && shapeSuit === 'c' && fastSuit.score < 0.84) {
         return 'c';
       }
       return fastSuit.suit;
     }
-    return classifyPipShape(pipMask.mask, pipMask.width, pipMask.box, colorFamily);
+    return shapeSuit;
   }
   return colorFamily === 'red' ? 'h' : 's';
 }
@@ -937,8 +942,10 @@ export async function readPokerStarsActionBar(
     if (sat < 45 && r >= 175) brightWhite++;
   }
   const meanLum = totalPx > 0 ? lumSum / totalPx : 0;
-  const isBlack = redBtnPixels < 40 && meanLum < 48;
-  if (redBtnPixels < 40 || brightWhite < 20) {
+  // Require substantial red button area (> 1.5% of the action bar zone, since 3x scale makes 40px tiny — e.g. 4 source px from a card/chat edge!)
+  const minRedArea = Math.max(350, Math.floor(totalPx * 0.015));
+  const isBlack = redBtnPixels < minRedArea && meanLum < 48;
+  if (redBtnPixels < minRedArea || brightWhite < 20) {
     return { hasTurn: false, toCall: null, actionBar: emptyActionBar(isBlack) };
   }
 
@@ -1283,10 +1290,16 @@ export async function readPokerStarsActionBar(
   }
 
   const toCall = state.canCheck ? 0 : state.callAmount;
+  const anyButtonParsed =
+    state.canFold || state.canCheck || state.callAmount !== null || state.betAction !== null;
+  // Require substantial red button area AND either parsed button text OR > 4% red button area (prevents stray red pixels from falsely setting hasTurn=true!)
   return {
-    hasTurn: state.canFold || state.canCheck || state.callAmount !== null || state.betAction !== null || redBtnPixels > 80,
+    hasTurn: anyButtonParsed || redBtnPixels >= Math.max(800, Math.floor(totalPx * 0.04)),
     toCall,
-    actionBar: state,
+    actionBar: {
+      ...state,
+      hasTurn: anyButtonParsed || redBtnPixels >= Math.max(800, Math.floor(totalPx * 0.04)),
+    },
   };
 }
 
@@ -1410,6 +1423,10 @@ export async function readNumericRoi(
         return fastNum.value;
       }
     }
+
+  if (roi.category === 'seat_bet' && (!fastNum || fastNum.confidence < 45)) {
+    return null;
+  }
 
   const pad = 16;
   const out = document.createElement('canvas');
@@ -3182,30 +3199,44 @@ export async function readCardRoiWithDebug(
   // Also inspect the large center suit pip on fully exposed cards (board_1..5 and hero_2) from the 6x canvas when available!
   // On PokerStars, the large center pip (x = 30..85%, y = 38..90%) is 2.5x larger and sharper than the tiny corner pip,
   // making Spade (♠) vs Club (♣) dramatically easier to separate!
+  // Look at `centerPipMaskArg`: when `hero_2` (front card) is on a 2-color PokerStars table (e.g. 6♦ in the screenshot!),
+  // `cx0 = 0.28..0.84, cy0 = 0.36..0.90` covers the BIG center pip, UNLESS `FeedBett`'s dark nameplate touches the right/bottom edge of `hero_2`
+  // OR `croppedSuitHiRes` was used only for `centerPipMaskArg` while `tight` included a shadow/border!
+  // Wait: if `cImg` touches `FeedBett`'s dark nameplate at `x = cw - 1` or `y = ch - 1`, `lum < 138` marks dark gray nameplate pixels and distorts `tight`!
+  // Fix: ONLY use `centerPipMaskArg` if the center box's outer 2px border has < 15% foreground ink (cleanly isolated on white paper!),
+  // AND on `isDiamondShape`, allow `topTipWidth < 0.45 && lowWidth < 0.55` even when compressed/small!
   const centerPipMaskArg = (() => {
     if (roi.id === 'hero_1') return undefined;
     const hiCtx = croppedSuitHiRes.getContext('2d', { willReadFrequently: true });
     if (!hiCtx) return undefined;
-    const cx0 = Math.floor(croppedSuitHiRes.width * 0.28);
+    const cx0 = Math.floor(croppedSuitHiRes.width * 0.26);
     const cy0 = Math.floor(croppedSuitHiRes.height * 0.36);
-    const cw = Math.max(16, Math.floor(croppedSuitHiRes.width * 0.56));
-    const ch = Math.max(16, Math.floor(croppedSuitHiRes.height * 0.54));
+    const cw = Math.max(16, Math.floor(croppedSuitHiRes.width * 0.54));
+    const ch = Math.max(16, Math.floor(croppedSuitHiRes.height * 0.52));
     if (cx0 + cw > croppedSuitHiRes.width || cy0 + ch > croppedSuitHiRes.height) return undefined;
     const cImg = hiCtx.getImageData(cx0, cy0, cw, ch);
     const cExt = extractForegroundMask(cImg);
     if (cExt.isInverted) return undefined;
     let blackOrColoredPx = 0;
-    for (let i = 0; i < cw * ch; i++) {
-      const p = i * 4;
-      const r = cImg.data[p];
-      const g = cImg.data[p + 1];
-      const b = cImg.data[p + 2];
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const isColored = Math.max(r, g, b) - Math.min(r, g, b) > 30 && lum < 200;
-      cExt.mask[i] = lum < 138 || isColored ? 1 : 0;
-      if (cExt.mask[i]) blackOrColoredPx++;
+    let edgeBorderPx = 0;
+    const edgeTotal = cw * 2 + ch * 2;
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < cw; x++) {
+        const i = y * cw + x;
+        const p = i * 4;
+        const r = cImg.data[p];
+        const g = cImg.data[p + 1];
+        const b = cImg.data[p + 2];
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        const isColored = Math.max(r, g, b) - Math.min(r, g, b) > 30 && lum < 200;
+        cExt.mask[i] = lum < 138 || isColored ? 1 : 0;
+        if (cExt.mask[i]) {
+          blackOrColoredPx++;
+          if (x === 0 || x === cw - 1 || y === 0 || y === ch - 1) edgeBorderPx++;
+        }
+      }
     }
-    if (blackOrColoredPx < 60) return undefined;
+    if (blackOrColoredPx < 60 || edgeBorderPx > edgeTotal * 0.15) return undefined;
     for (let x = 0; x < cw; x++) {
       cExt.mask[x] = 0;
       cExt.mask[(ch - 1) * cw + x] = 0;
