@@ -589,19 +589,22 @@ export function App() {
     let reconnectTimer: number | null = null;
     let ws: WebSocket | null = null;
 
+    const wsHost = window.location.hostname || '127.0.0.1';
+    const wsUrl = `ws://${wsHost}:8765`;
+
     const connect = () => {
       if (closed) return;
       try {
-        ws = new WebSocket('ws://127.0.0.1:8765');
+        ws = new WebSocket(wsUrl);
       } catch {
-        setStatusMessage('Impossibile aprire WebSocket locale (usa http://localhost:12000).');
+        setStatusMessage(`Impossibile aprire WebSocket locale (${wsUrl}).`);
         return;
       }
 
       ws.onopen = () => {
         if (closed) return;
         setLocalAgentConnected(true);
-        setStatusMessage('Agente Locale connesso (OpenCV lossless · ws://127.0.0.1:8765).');
+        setStatusMessage(`Agente Locale connesso (OpenCV lossless · ${wsUrl}).`);
       };
 
       ws.onmessage = (event) => {

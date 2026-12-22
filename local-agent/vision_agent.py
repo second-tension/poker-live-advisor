@@ -729,7 +729,7 @@ async def serve(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Poker Live Advisor Local Vision Agent (Windows 11 / 2-color)")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--monitor", type=int, default=0, help="0 = auto-detect monitor with table, 1/2/... = specific monitor")
     parser.add_argument("--window-title", default="", help="Optional partial window title of replay/video player")
