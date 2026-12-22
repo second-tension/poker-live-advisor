@@ -4,7 +4,15 @@ Agente locale ad alte prestazioni (`mss` + `OpenCV` + `RapidOCR` + `WebSocket`) 
 
 > **Nota**: pensato esclusivamente per analisi offline di replay, video registrati, test e studio.
 
-## 1. Installazione su Windows 11 (una volta sola)
+## Avvio con 1 click su Windows 11 (consigliato)
+
+Fai doppio click su **`AVVIA_ADVISOR.bat`** nella cartella principale del repository:
+- installa automaticamente `node_modules` e l'ambiente Python `.venv` (se mancano)
+- apre l'agente vision (`ws://127.0.0.1:8765`), la web app (`http://localhost:12000`) e il browser.
+
+---
+
+## 1. Installazione manuale su Windows 11 (opzionale)
 
 Apri PowerShell o Prompt dei Comandi nella cartella del repository:
 
