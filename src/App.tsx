@@ -489,12 +489,24 @@ export function App() {
         // Mirror PC browser scan results to any phone/viewer connected via ws://...:8765 (Agente ON)
         if (!localAgentActive) {
           const wsHost = window.location.hostname || '127.0.0.1';
-          if (
-            (wsHost === 'localhost' || wsHost === '127.0.0.1') &&
-            (!relayWsRef.current || relayWsRef.current.readyState === WebSocket.CLOSED)
-          ) {
+          if (!relayWsRef.current || relayWsRef.current.readyState === WebSocket.CLOSED) {
             try {
-              relayWsRef.current = new WebSocket(`ws://${wsHost}:8765`);
+              const relayWs = new WebSocket(`ws://${wsHost}:8765`);
+              relayWs.onopen = () => {
+                try {
+                  relayWs.send(
+                    JSON.stringify({
+                      type: 'browser_snapshot',
+                      latencyMs: scanResult.latencyMs,
+                      tableConf: Number(activeBounds.confidence.toFixed(2)),
+                      snapshot: finalSnap,
+                    }),
+                  );
+                } catch {
+                  // ignore
+                }
+              };
+              relayWsRef.current = relayWs;
             } catch {
               // ignore if local agent isn't running
             }

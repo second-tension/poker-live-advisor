@@ -527,6 +527,12 @@ class LocalVisionPipeline:
         self.cached_bets: List[float] = [0.0] * 6
         self.last_felt: Tuple[float, float, float, float, float] = (0.08, 0.14, 0.84, 0.72, 0.2)
         self.last_heartbeat_at = 0.0
+        self.cached_action_bar: Dict[str, Any] = {"hasTurn": False, "isBlack": True, "canFold": False, "canCheck": False, "callAmount": None, "betAction": None, "betAmount": None, "labels": []}
+        self.last_ocr_at: Dict[str, float] = {}
+        self.prev_zone_hashes: Dict[str, int] = {}
+        self.selected_monitor_cache: Optional[Dict[str, int]] = None
+        self.last_monitor_scan_at: float = 0.0
+        self.last_payload: Optional[Dict[str, Any]] = None
 
     def _select_capture_region(self, sct: mss.mss) -> Dict[str, int]:
         if self.args.window_title and gw is not None:
@@ -535,6 +541,10 @@ class LocalVisionPipeline:
                 win = wins[0]
                 return {"left": int(win.left), "top": int(win.top), "width": int(win.width), "height": int(win.height)}
         if self.args.monitor == 0:
+            now_m = time.time()
+            # Re-scan all monitors at most once every 6 seconds (not on every 65ms frame!)
+            if self.selected_monitor_cache is not None and (now_m - self.last_monitor_scan_at) < 6.0:
+                return self.selected_monitor_cache
             # Auto-scan all monitors to find the one with the poker felt!
             best_mon = dict(sct.monitors[1])
             best_conf = 0.0
@@ -544,12 +554,36 @@ class LocalVisionPipeline:
                 if c > best_conf:
                     best_conf = c
                     best_mon = dict(m)
+            self.selected_monitor_cache = best_mon
+            self.last_monitor_scan_at = now_m
             return best_mon
         mon_idx = min(self.args.monitor, len(sct.monitors) - 1)
         return dict(sct.monitors[mon_idx])
 
-    def _read_amount(self, crop: np.ndarray) -> Optional[float]:
+    def _zone_changed(self, key: str, crop: np.ndarray, min_interval: float = 0.35) -> bool:
+        if crop.size == 0:
+            return False
+        now_z = time.time()
+        last_t = self.last_ocr_at.get(key, 0.0)
+        if now_z - last_t < min_interval:
+            return False
+        tiny = cv2.resize(crop, (24, 10), interpolation=cv2.INTER_AREA)
+        sig = int(np.mean(tiny) * 100) + int(np.std(tiny) * 100) * 10000
+        prev = self.prev_zone_hashes.get(key)
+        if prev is not None and abs(sig - prev) < 350:
+            return False
+        self.prev_zone_hashes[key] = sig
+        self.last_ocr_at[key] = now_z
+        return True
+
+    def _read_amount(self, crop: np.ndarray, key: str = "") -> Optional[float]:
         if crop.size == 0 or self.ocr is None:
+            return None
+        # Skip expensive RapidOCR when there are almost no bright/white text pixels in the crop!
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        if int(np.count_nonzero(gray > 155)) < 8:
+            return None
+        if key and not self._zone_changed(key, crop, 0.4):
             return None
         res, _ = self.ocr(crop)
         if not res:
@@ -608,9 +642,21 @@ class LocalVisionPipeline:
             if bc is not None:
                 board_cards.append(bc)
 
-        action_bar = read_action_bar(bgr, felt, self.ocr)
+        action_bar_crop = crop_abs_norm(bgr, max(0.0, fx - fw * 0.06), min(0.95, fy + fh * 0.88), min(1.0, fw * 1.12), min(0.30, fh * 0.34))
+        b_ab, g_ab, r_ab = cv2.split(action_bar_crop) if action_bar_crop.size else (None, None, None)
+        red_px_ab = int(np.count_nonzero((r_ab >= 115) & (r_ab.astype(int) - g_ab.astype(int) > 35) & (r_ab.astype(int) - b_ab.astype(int) > 35))) if r_ab is not None else 0
+        if red_px_ab < 40:
+            mean_lum_ab = float(np.mean(cv2.cvtColor(action_bar_crop, cv2.COLOR_BGR2GRAY))) if action_bar_crop.size else 0.0
+            action_bar = {"hasTurn": False, "isBlack": mean_lum_ab < 48, "canFold": False, "canCheck": False, "callAmount": None, "betAction": None, "betAmount": None, "labels": []}
+            self.cached_action_bar = action_bar
+        elif self._zone_changed("action_bar", action_bar_crop, 0.35):
+            action_bar = read_action_bar(bgr, felt, self.ocr)
+            self.cached_action_bar = action_bar
+        else:
+            action_bar = self.cached_action_bar
+
         if self.ocr is not None:
-            pot_val = self._read_amount(crop_abs_norm(bgr, fx + fw * 0.36, fy + fh * 0.24, fw * 0.28, fh * 0.12))
+            pot_val = self._read_amount(crop_abs_norm(bgr, fx + fw * 0.36, fy + fh * 0.24, fw * 0.28, fh * 0.12), "pot")
             if pot_val is not None:
                 self.cached_pot = pot_val
 
@@ -623,7 +669,7 @@ class LocalVisionPipeline:
                 (5, fx + fw * 0.62, fy + fh * 0.56, fw * 0.22, fh * 0.22),
             ]
             for s, bzx, bzy, bzw, bzh in bet_zones:
-                bet_val = self._read_amount(crop_abs_norm(bgr, bzx, bzy, bzw, bzh))
+                bet_val = self._read_amount(crop_abs_norm(bgr, bzx, bzy, bzw, bzh), f"bet_{s}")
                 if bet_val is not None:
                     self.cached_bets[s] = bet_val
 
@@ -699,6 +745,11 @@ async def serve(args: argparse.Namespace) -> None:
         nonlocal last_browser_relay_at
         clients.add(ws)
         print(f"[WS] Client connected ({len(clients)} total)")
+        if pipeline.last_payload is not None:
+            try:
+                await ws.send(json.dumps(pipeline.last_payload))
+            except Exception:
+                pass
         try:
             async for raw_msg in ws:
                 try:
@@ -708,12 +759,14 @@ async def serve(args: argparse.Namespace) -> None:
                 if isinstance(data, dict) and data.get("type") == "browser_snapshot":
                     browser_publishers.add(ws)
                     last_browser_relay_at = time.time()
-                    fwd = json.dumps({
+                    payload_fwd = {
                         "type": "table_snapshot",
                         "latencyMs": data.get("latencyMs", 0),
                         "tableConf": data.get("tableConf", 1.0),
                         "snapshot": data.get("snapshot"),
-                    })
+                    }
+                    pipeline.last_payload = payload_fwd
+                    fwd = json.dumps(payload_fwd)
                     targets = [c for c in list(clients) if c is not ws]
                     if targets:
                         await asyncio.gather(*(c.send(fwd) for c in targets), return_exceptions=True)
@@ -738,6 +791,7 @@ async def serve(args: argparse.Namespace) -> None:
                     bgr = raw[:, :, :3]
                     payload = pipeline.process_frame(bgr)
                     if payload is not None:
+                        pipeline.last_payload = payload
                         snap = payload["snapshot"]
                         now_log = time.time()
                         if now_log - last_log >= 1.5 or snap["heroCards"] or snap["boardCards"]:
