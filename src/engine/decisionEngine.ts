@@ -21,6 +21,7 @@ import {
 } from './ranges';
 
 const POSTFLOP_ORDER: Position6Max[] = ['SB', 'BB', 'UTG', 'MP', 'CO', 'BTN'];
+const equityMemoCache = new Map<string, number>();
 
 export interface HandContextInput {
   snapshot: TableSnapshot;
@@ -223,27 +224,33 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
     };
   }
 
-  // Estimate equity vs opponent range using Monte Carlo
-  const oppCombos = buildOpponentRangeCombos(
-    estVpip,
-    aggressorSeat !== null && aggressorSeat !== heroSeatIdx,
-    [...snapshot.heroCards, ...snapshot.boardCards],
-  );
-  // Deterministic seed based on Hero cards + Board + Street + Active Opponents so equity NEVER jitters randomly between scans!
-  let seed = 2166136261;
-  for (const c of [...snapshot.heroCards, ...snapshot.boardCards]) {
-    seed = Math.imul(seed ^ (RANK_VALUE[c.rank] * 7 + c.suit.charCodeAt(0)), 16777619);
+  // Estimate equity vs opponent range using Monte Carlo (cached by exact cards + opp count + aggro)
+  const equityCacheKey = `${snapshot.heroCards.map((c) => c.rank + c.suit).join('')}|${snapshot.boardCards.map((c) => c.rank + c.suit).join('')}|${activeOpponents.length}|${estVpip}|${aggressorSeat !== null && aggressorSeat !== heroSeatIdx ? 1 : 0}`;
+  let equityPct = equityMemoCache.get(equityCacheKey);
+  if (equityPct === undefined) {
+    const oppCombos = buildOpponentRangeCombos(
+      estVpip,
+      aggressorSeat !== null && aggressorSeat !== heroSeatIdx,
+      [...snapshot.heroCards, ...snapshot.boardCards],
+    );
+    // Deterministic seed based on Hero cards + Board + Street + Active Opponents so equity NEVER jitters randomly between scans!
+    let seed = 2166136261;
+    for (const c of [...snapshot.heroCards, ...snapshot.boardCards]) {
+      seed = Math.imul(seed ^ (RANK_VALUE[c.rank] * 7 + c.suit.charCodeAt(0)), 16777619);
+    }
+    seed = Math.imul(seed ^ (activeOpponents.length * 31 + estVpip), 16777619);
+    const iterations = street === 'preflop' ? 400 : 550;
+    equityPct = estimateEquityMonteCarlo(
+      snapshot.heroCards,
+      snapshot.boardCards,
+      oppCombos,
+      Math.max(1, activeOpponents.length),
+      iterations,
+      seed >>> 0,
+    );
+    if (equityMemoCache.size > 400) equityMemoCache.clear();
+    equityMemoCache.set(equityCacheKey, equityPct);
   }
-  seed = Math.imul(seed ^ (activeOpponents.length * 31 + estVpip), 16777619);
-  const iterations = street === 'preflop' ? 400 : 550;
-  const equityPct = estimateEquityMonteCarlo(
-    snapshot.heroCards,
-    snapshot.boardCards,
-    oppCombos,
-    Math.max(1, activeOpponents.length),
-    iterations,
-    seed >>> 0,
-  );
 
   // EV estimate for Call when facing a bet
   const callBB = toCall / bb;

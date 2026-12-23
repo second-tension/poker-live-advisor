@@ -533,6 +533,9 @@ class LocalVisionPipeline:
         self.selected_monitor_cache: Optional[Dict[str, int]] = None
         self.last_monitor_scan_at: float = 0.0
         self.last_payload: Optional[Dict[str, Any]] = None
+        self.cached_hero_boxes: Dict[Tuple[int, int, int, int], Dict[str, str]] = {}
+        self.cached_board_boxes: Dict[Tuple[int, int, int, int], Dict[str, str]] = {}
+        self.prev_frame_tiny: Optional[np.ndarray] = None
 
     def _select_capture_region(self, sct: mss.mss) -> Dict[str, int]:
         if self.args.window_title and gw is not None:
@@ -596,6 +599,14 @@ class LocalVisionPipeline:
 
     def process_frame(self, bgr: np.ndarray) -> Optional[Dict[str, Any]]:
         t0 = time.perf_counter()
+        tiny = cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA)
+        now_f = time.time()
+        if self.prev_frame_tiny is not None and (now_f - self.last_heartbeat_at) < 1.5:
+            diff_val = float(np.mean(cv2.absdiff(tiny, self.prev_frame_tiny)))
+            if diff_val < 0.8:
+                return None
+        self.prev_frame_tiny = tiny
+
         fx, fy, fw, fh, conf = detect_felt_bounds(bgr)
         if conf >= 0.7:
             self.last_felt = (fx, fy, fw, fh, conf)
@@ -655,7 +666,9 @@ class LocalVisionPipeline:
         else:
             action_bar = self.cached_action_bar
 
-        if self.ocr is not None:
+        hero_cards_changed = hero_sig != self.last_hero_sig
+        if self.ocr is not None and not hero_cards_changed:
+            # Only read pot/bets when hero cards are already settled, NEVER blocking the initial card-deal frame!
             pot_val = self._read_amount(crop_abs_norm(bgr, fx + fw * 0.36, fy + fh * 0.24, fw * 0.28, fh * 0.12), "pot")
             if pot_val is not None:
                 self.cached_pot = pot_val
@@ -683,8 +696,9 @@ class LocalVisionPipeline:
             "bets": self.cached_bets,
             "ab": action_bar,
         }, sort_keys=True)
+        # Send ONLY when card/pot/bet/action state actually changed; otherwise heartbeat at most once every 3s
         now = time.time()
-        if sig == self.last_snapshot_sig and now - self.last_heartbeat_at < 1.5:
+        if sig == self.last_snapshot_sig and now - self.last_heartbeat_at < 3.0:
             return None
         self.last_snapshot_sig = sig
         self.last_heartbeat_at = now
@@ -743,6 +757,14 @@ async def serve(args: argparse.Namespace) -> None:
 
     async def ws_handler(ws: Any) -> None:
         nonlocal last_browser_relay_at
+        # Disable Nagle's algorithm so small JSON snapshot packets flush immediately over Wi-Fi without 200ms+ TCP delay!
+        try:
+            sock = ws.transport.get_extra_info("socket") if ws.transport else None
+            if sock is not None:
+                import socket as _socket
+                sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
         clients.add(ws)
         print(f"[WS] Client connected ({len(clients)} total)")
         if pipeline.last_payload is not None:
@@ -756,40 +778,61 @@ async def serve(args: argparse.Namespace) -> None:
                     data = json.loads(raw_msg)
                 except Exception:
                     data = None
-                if isinstance(data, dict) and data.get("type") == "browser_snapshot":
-                    browser_publishers.add(ws)
-                    last_browser_relay_at = time.time()
-                    payload_fwd = {
-                        "type": "table_snapshot",
-                        "latencyMs": data.get("latencyMs", 0),
-                        "tableConf": data.get("tableConf", 1.0),
-                        "snapshot": data.get("snapshot"),
-                    }
-                    pipeline.last_payload = payload_fwd
-                    fwd = json.dumps(payload_fwd)
-                    targets = [c for c in list(clients) if c is not ws]
-                    if targets:
-                        await asyncio.gather(*(c.send(fwd) for c in targets), return_exceptions=True)
+                if isinstance(data, dict):
+                    mtype = data.get("type")
+                    if mtype == "browser_keepalive":
+                        browser_publishers.add(ws)
+                        last_browser_relay_at = time.time()
+                    elif mtype == "browser_stop":
+                        browser_publishers.discard(ws)
+                    elif mtype == "browser_snapshot":
+                        browser_publishers.add(ws)
+                        last_browser_relay_at = time.time()
+                        payload_fwd = {
+                            "type": "table_snapshot",
+                            "latencyMs": data.get("latencyMs", 0),
+                            "tableConf": data.get("tableConf", 1.0),
+                            "snapshot": data.get("snapshot"),
+                        }
+                        pipeline.last_payload = payload_fwd
+                        fwd = json.dumps(payload_fwd)
+                        targets = [c for c in list(clients) if c is not ws]
+                        if targets:
+                            print(f"[Relay] PC -> {len(targets)} phone(s) hero={data.get('snapshot', {}).get('heroCards', [])} board={data.get('snapshot', {}).get('boardCards', [])} ({data.get('latencyMs', 0)}ms)")
+                            await asyncio.gather(*(c.send(fwd) for c in targets), return_exceptions=True)
+        except Exception:
+            pass
         finally:
             clients.discard(ws)
             browser_publishers.discard(ws)
             print(f"[WS] Client disconnected ({len(clients)} total)")
 
-    async with websockets.serve(ws_handler, args.host, args.port):
+    async with websockets.serve(ws_handler, args.host, args.port, ping_interval=None, compression=None):
         print(f"[Agent] WebSocket listening on ws://{args.host}:{args.port} (monitor={args.monitor}, window={args.window_title or 'full'}, ocr={'ON' if pipeline.ocr else 'OFF'})")
         with mss.mss() as sct:
             print(f"[Agent] Available monitors ({len(sct.monitors) - 1}): {sct.monitors[1:]}")
             interval = max(0.03, args.interval_ms / 1000.0)
             last_log = 0.0
+            from concurrent.futures import ThreadPoolExecutor
+            capture_executor = ThreadPoolExecutor(max_workers=1)
+            loop = asyncio.get_running_loop()
+            thread_sct: Optional[Any] = None
+            def _capture_and_process() -> Optional[Dict[str, Any]]:
+                nonlocal thread_sct
+                if thread_sct is None:
+                    thread_sct = mss.mss()
+                region = pipeline._select_capture_region(thread_sct)
+                raw = np.asarray(thread_sct.grab(region))
+                bgr = raw[:, :, :3]
+                return pipeline.process_frame(bgr)
+
             while True:
                 t_start = time.perf_counter()
                 # If PC browser Play/Video mode is actively streaming snapshots, pause Python screen-grabbing so phone sees exact PC engine output!
-                browser_streaming = len(browser_publishers) > 0 and (time.time() - last_browser_relay_at) < 2.5
+                # Also: ONLY run Python screen-grabbing if NO browser publisher is connected at all OR keepalive expired (> 3.0s).
+                browser_streaming = len(browser_publishers) > 0 and (time.time() - last_browser_relay_at) < 3.0
                 if clients and not browser_streaming:
-                    region = pipeline._select_capture_region(sct)
-                    raw = np.asarray(sct.grab(region))
-                    bgr = raw[:, :, :3]
-                    payload = pipeline.process_frame(bgr)
+                    payload = await loop.run_in_executor(capture_executor, _capture_and_process)
                     if payload is not None:
                         pipeline.last_payload = payload
                         snap = payload["snapshot"]

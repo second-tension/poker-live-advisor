@@ -76,6 +76,8 @@ export function App() {
   const stateMachineRef = useRef(new HandStateMachine());
   const screenReaderRef = useRef(new ScreenTableReader());
   const relayWsRef = useRef<WebSocket | null>(null);
+  const lastKeepaliveAtRef = useRef<number>(0);
+  const lastRelayedSigRef = useRef<string>('');
   const captureVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const fileVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -288,12 +290,15 @@ export function App() {
         hiddenCanvasRef.current = document.createElement('canvas');
       }
       const canvas = hiddenCanvasRef.current;
-      canvas.width = w;
-      canvas.height = h;
+      const targetScale = w > 1600 ? 1600 / w : 1;
+      const scanW = Math.round(w * targetScale);
+      const scanH = Math.round(h * targetScale);
+      canvas.width = scanW;
+      canvas.height = scanH;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
 
-      ctx.drawImage(source, 0, 0, w, h);
+      ctx.drawImage(source, 0, 0, scanW, scanH);
 
       let activeRois = roisRef.current;
       let forceDueToAdapt = forceFullScan;
@@ -486,22 +491,34 @@ export function App() {
         }
 
         ingestSnapshot(finalSnap);
-        // Mirror PC browser scan results to any phone/viewer connected via ws://...:8765 (Agente ON)
+        // Throttle identical browser_snapshot relay sends unless snapshot payload changed,
+        // and send immediately whenever anything changes!
         if (!localAgentActive) {
           const wsHost = window.location.hostname || '127.0.0.1';
+          const snapshotSig = JSON.stringify({
+            h: finalSnap.heroCards,
+            b: finalSnap.boardCards,
+            d: finalSnap.dealerSeat,
+            p: finalSnap.pot,
+            ab: finalSnap.actionBar,
+            s: finalSnap.seats.map((x) => [x.bet, x.inHand, x.lastAction]),
+          });
+          const changedForRelay = snapshotSig !== lastRelayedSigRef.current;
+          const buildRelayPayload = () => {
+            lastRelayedSigRef.current = snapshotSig;
+            return JSON.stringify({
+              type: 'browser_snapshot',
+              latencyMs: scanResult.latencyMs,
+              tableConf: Number(activeBounds.confidence.toFixed(2)),
+              snapshot: finalSnap,
+            });
+          };
           if (!relayWsRef.current || relayWsRef.current.readyState === WebSocket.CLOSED) {
             try {
               const relayWs = new WebSocket(`ws://${wsHost}:8765`);
               relayWs.onopen = () => {
                 try {
-                  relayWs.send(
-                    JSON.stringify({
-                      type: 'browser_snapshot',
-                      latencyMs: scanResult.latencyMs,
-                      tableConf: Number(activeBounds.confidence.toFixed(2)),
-                      snapshot: finalSnap,
-                    }),
-                  );
+                  relayWs.send(buildRelayPayload());
                 } catch {
                   // ignore
                 }
@@ -510,19 +527,22 @@ export function App() {
             } catch {
               // ignore if local agent isn't running
             }
-          }
-          if (relayWsRef.current && relayWsRef.current.readyState === WebSocket.OPEN) {
-            try {
-              relayWsRef.current.send(
-                JSON.stringify({
-                  type: 'browser_snapshot',
-                  latencyMs: scanResult.latencyMs,
-                  tableConf: Number(activeBounds.confidence.toFixed(2)),
-                  snapshot: finalSnap,
-                }),
-              );
-            } catch {
-              // ignore
+          } else if (relayWsRef.current.readyState === WebSocket.OPEN) {
+            const nowR = Date.now();
+            if (changedForRelay) {
+              try {
+                relayWsRef.current.send(buildRelayPayload());
+                lastKeepaliveAtRef.current = nowR;
+              } catch {
+                // ignore
+              }
+            } else if (nowR - lastKeepaliveAtRef.current >= 500) {
+              lastKeepaliveAtRef.current = nowR;
+              try {
+                relayWsRef.current.send('{"type":"browser_keepalive"}');
+              } catch {
+                // ignore
+              }
             }
           }
         }
@@ -549,6 +569,23 @@ export function App() {
         setStatusMessage(
           `Hero: ${heroTxt} | Board: ${boardTxt} | Pot: €${scanResult.snapshot.pot.toFixed(2)} | ${barTxt} (${scanResult.latencyMs}ms)`,
         );
+      } else if (!localAgentActive) {
+        const wsHost = window.location.hostname || '127.0.0.1';
+        const nowKeep = Date.now();
+        if (!relayWsRef.current || relayWsRef.current.readyState === WebSocket.CLOSED) {
+          try {
+            relayWsRef.current = new WebSocket(`ws://${wsHost}:8765`);
+          } catch {
+            // ignore
+          }
+        } else if (relayWsRef.current.readyState === WebSocket.OPEN && nowKeep - lastKeepaliveAtRef.current >= 500) {
+          lastKeepaliveAtRef.current = nowKeep;
+          try {
+            relayWsRef.current.send('{"type":"browser_keepalive"}');
+          } catch {
+            // ignore
+          }
+        }
       }
     },
     [saveRois, smallBlind, bigBlind, fourColorDeck, ingestSnapshot],
@@ -605,7 +642,18 @@ export function App() {
 
   // Live Turbo polling loop (browser fallback; paused when Local Agent WS is active)
   useEffect(() => {
-    if (!isRecording || localAgentActive) return;
+    if (!isRecording || localAgentActive) {
+      if (relayWsRef.current && relayWsRef.current.readyState === WebSocket.OPEN) {
+        try {
+          relayWsRef.current.send('{"type":"browser_stop"}');
+        } catch {
+          // ignore
+        }
+        relayWsRef.current.close();
+        relayWsRef.current = null;
+      }
+      return;
+    }
 
     let cancelled = false;
     let timerId: number | null = null;
@@ -638,9 +686,73 @@ export function App() {
     let closed = false;
     let reconnectTimer: number | null = null;
     let ws: WebSocket | null = null;
+    let latestMsgData: string | null = null;
+    let rafPending = false;
 
     const wsHost = window.location.hostname || '127.0.0.1';
     const wsUrl = `ws://${wsHost}:8765`;
+
+    const processLatestMessage = () => {
+      rafPending = false;
+      const raw = latestMsgData;
+      latestMsgData = null;
+      if (closed || !raw) return;
+      try {
+        const msg = JSON.parse(raw) as {
+          type?: string;
+          latencyMs?: number;
+          tableConf?: number;
+          snapshot?: TableSnapshot;
+        };
+        if (msg.type !== 'table_snapshot' || !msg.snapshot) return;
+        if (typeof msg.latencyMs === 'number') {
+          setLastScanLatencyMs(Math.round(msg.latencyMs));
+        }
+        const incoming: TableSnapshot = {
+          ...msg.snapshot,
+          smallBlind,
+          bigBlind,
+        };
+        const ov = manualOverridesRef.current;
+        const hasOverrides = Object.keys(ov.hero).length > 0 || Object.keys(ov.board).length > 0;
+        let finalIncoming = incoming;
+        if (hasOverrides) {
+          const mergedHero: (Card | null)[] = [
+            incoming.heroCards[0] ?? null,
+            incoming.heroCards[1] ?? null,
+          ];
+          for (const [k, v] of Object.entries(ov.hero)) {
+            const idx = Number(k);
+            if (idx === 0 || idx === 1) mergedHero[idx] = v;
+          }
+          const mergedBoard: (Card | null)[] = [
+            incoming.boardCards[0] ?? null,
+            incoming.boardCards[1] ?? null,
+            incoming.boardCards[2] ?? null,
+            incoming.boardCards[3] ?? null,
+            incoming.boardCards[4] ?? null,
+          ];
+          for (const [k, v] of Object.entries(ov.board)) {
+            const idx = Number(k);
+            if (idx >= 0 && idx < 5) mergedBoard[idx] = v;
+          }
+          finalIncoming = {
+            ...incoming,
+            heroCards: mergedHero.filter((c): c is Card => Boolean(c)),
+            boardCards: mergedBoard.filter((c): c is Card => Boolean(c)),
+          };
+        }
+        setDealerSeat(finalIncoming.dealerSeat);
+        ingestSnapshot(finalIncoming);
+        const heroTxt = finalIncoming.heroCards.map((c) => c.rank + c.suit).join(' ') || '-';
+        const boardTxt = finalIncoming.boardCards.map((c) => c.rank + c.suit).join(' ') || '-';
+        setStatusMessage(
+          `Agente Locale · TableConf=${msg.tableConf ?? '-'} · Hero: ${heroTxt} | Board: ${boardTxt} | Pot: €${incoming.pot.toFixed(2)} (${msg.latencyMs ?? 0}ms)`,
+        );
+      } catch {
+        // ignore malformed frames
+      }
+    };
 
     const connect = () => {
       if (closed) return;
@@ -659,60 +771,11 @@ export function App() {
 
       ws.onmessage = (event) => {
         if (closed) return;
-        try {
-          const msg = JSON.parse(String(event.data)) as {
-            type?: string;
-            latencyMs?: number;
-            tableConf?: number;
-            snapshot?: TableSnapshot;
-          };
-          if (msg.type !== 'table_snapshot' || !msg.snapshot) return;
-          if (typeof msg.latencyMs === 'number') {
-            setLastScanLatencyMs(Math.round(msg.latencyMs));
-          }
-          const incoming: TableSnapshot = {
-            ...msg.snapshot,
-            smallBlind,
-            bigBlind,
-          };
-          const ov = manualOverridesRef.current;
-          const hasOverrides = Object.keys(ov.hero).length > 0 || Object.keys(ov.board).length > 0;
-          let finalIncoming = incoming;
-          if (hasOverrides) {
-            const mergedHero: (Card | null)[] = [
-              incoming.heroCards[0] ?? null,
-              incoming.heroCards[1] ?? null,
-            ];
-            for (const [k, v] of Object.entries(ov.hero)) {
-              const idx = Number(k);
-              if (idx === 0 || idx === 1) mergedHero[idx] = v;
-            }
-            const mergedBoard: (Card | null)[] = [
-              incoming.boardCards[0] ?? null,
-              incoming.boardCards[1] ?? null,
-              incoming.boardCards[2] ?? null,
-              incoming.boardCards[3] ?? null,
-              incoming.boardCards[4] ?? null,
-            ];
-            for (const [k, v] of Object.entries(ov.board)) {
-              const idx = Number(k);
-              if (idx >= 0 && idx < 5) mergedBoard[idx] = v;
-            }
-            finalIncoming = {
-              ...incoming,
-              heroCards: mergedHero.filter((c): c is Card => Boolean(c)),
-              boardCards: mergedBoard.filter((c): c is Card => Boolean(c)),
-            };
-          }
-          setDealerSeat(finalIncoming.dealerSeat);
-          ingestSnapshot(finalIncoming);
-          const heroTxt = finalIncoming.heroCards.map((c) => c.rank + c.suit).join(' ') || '-';
-          const boardTxt = finalIncoming.boardCards.map((c) => c.rank + c.suit).join(' ') || '-';
-          setStatusMessage(
-            `Agente Locale · TableConf=${msg.tableConf ?? '-'} · Hero: ${heroTxt} | Board: ${boardTxt} | Pot: €${incoming.pot.toFixed(2)} (${msg.latencyMs ?? 0}ms)`,
-          );
-        } catch {
-          // ignore malformed frames
+        // Coalesce burst frames so slow mobile devices ALWAYS render only the newest frame without backlog!
+        latestMsgData = String(event.data);
+        if (!rafPending) {
+          rafPending = true;
+          window.requestAnimationFrame(processLatestMessage);
         }
       };
 
@@ -1042,7 +1105,7 @@ export function App() {
         {/* 1. Top Row: Live Stream Preview LEFT + Parsed Table & Compact Operational Callout RIGHT */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
           <section className="lg:col-span-7 bg-slate-900/80 border border-slate-800 rounded-2xl p-3 flex flex-col">
-            <div className="relative w-full aspect-video flex-1 min-h-[300px] bg-slate-950 rounded-xl border border-slate-800 overflow-hidden">
+            <div className={`relative w-full aspect-video flex-1 ${localAgentActive && !hasStream ? 'min-h-[110px]' : 'min-h-[300px]'} bg-slate-950 rounded-xl border border-slate-800 overflow-hidden`}>
               <video
                 ref={previewVideoRef}
                 autoPlay
@@ -1073,12 +1136,27 @@ export function App() {
               )}
               {!hasStream && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-4 text-slate-400">
-                  <p className="text-sm font-semibold text-slate-200">
-                    Riquadro Registrazione Tavolo (Turbo 80ms • Auto-Adattamento Attivo)
-                  </p>
-                  <p className="text-xs text-slate-500 mt-1">
-                    Premi <span className="text-emerald-400 font-semibold">Play</span> e seleziona la finestra di PokerStars.
-                  </p>
+                  {localAgentActive ? (
+                    <>
+                      <p className="text-sm font-semibold text-emerald-300">
+                        {localAgentConnected
+                          ? 'Modalità Ricezione Live (Agente ON)'
+                          : 'Connessione all’Agente sul PC in corso...'}
+                      </p>
+                      <p className="text-xs text-slate-400 mt-1">
+                        Lo streaming è solo dati tavolo (Carte, Board, Piatto e Consiglio in tempo reale — il video resta sul PC).
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-sm font-semibold text-slate-200">
+                        Riquadro Registrazione Tavolo (Turbo 80ms • Auto-Adattamento Attivo)
+                      </p>
+                      <p className="text-xs text-slate-500 mt-1">
+                        Premi <span className="text-emerald-400 font-semibold">Play</span> e seleziona la finestra di PokerStars.
+                      </p>
+                    </>
+                  )}
                 </div>
               )}
               {hasStream && showOverlayBoxes && (
