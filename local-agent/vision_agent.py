@@ -691,15 +691,35 @@ class LocalVisionPipeline:
 
 async def serve(args: argparse.Namespace) -> None:
     clients: set[Any] = set()
+    browser_publishers: set[Any] = set()
+    last_browser_relay_at = 0.0
     pipeline = LocalVisionPipeline(args)
 
     async def ws_handler(ws: Any) -> None:
+        nonlocal last_browser_relay_at
         clients.add(ws)
         print(f"[WS] Client connected ({len(clients)} total)")
         try:
-            await ws.wait_closed()
+            async for raw_msg in ws:
+                try:
+                    data = json.loads(raw_msg)
+                except Exception:
+                    data = None
+                if isinstance(data, dict) and data.get("type") == "browser_snapshot":
+                    browser_publishers.add(ws)
+                    last_browser_relay_at = time.time()
+                    fwd = json.dumps({
+                        "type": "table_snapshot",
+                        "latencyMs": data.get("latencyMs", 0),
+                        "tableConf": data.get("tableConf", 1.0),
+                        "snapshot": data.get("snapshot"),
+                    })
+                    targets = [c for c in list(clients) if c is not ws]
+                    if targets:
+                        await asyncio.gather(*(c.send(fwd) for c in targets), return_exceptions=True)
         finally:
             clients.discard(ws)
+            browser_publishers.discard(ws)
             print(f"[WS] Client disconnected ({len(clients)} total)")
 
     async with websockets.serve(ws_handler, args.host, args.port):
@@ -710,7 +730,9 @@ async def serve(args: argparse.Namespace) -> None:
             last_log = 0.0
             while True:
                 t_start = time.perf_counter()
-                if clients:
+                # If PC browser Play/Video mode is actively streaming snapshots, pause Python screen-grabbing so phone sees exact PC engine output!
+                browser_streaming = len(browser_publishers) > 0 and (time.time() - last_browser_relay_at) < 2.5
+                if clients and not browser_streaming:
                     region = pipeline._select_capture_region(sct)
                     raw = np.asarray(sct.grab(region))
                     bgr = raw[:, :, :3]

@@ -75,6 +75,7 @@ export function App() {
 
   const stateMachineRef = useRef(new HandStateMachine());
   const screenReaderRef = useRef(new ScreenTableReader());
+  const relayWsRef = useRef<WebSocket | null>(null);
   const captureVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const fileVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -485,6 +486,34 @@ export function App() {
         }
 
         ingestSnapshot(finalSnap);
+        // Mirror PC browser scan results to any phone/viewer connected via ws://...:8765 (Agente ON)
+        if (!localAgentActive) {
+          const wsHost = window.location.hostname || '127.0.0.1';
+          if (
+            (wsHost === 'localhost' || wsHost === '127.0.0.1') &&
+            (!relayWsRef.current || relayWsRef.current.readyState === WebSocket.CLOSED)
+          ) {
+            try {
+              relayWsRef.current = new WebSocket(`ws://${wsHost}:8765`);
+            } catch {
+              // ignore if local agent isn't running
+            }
+          }
+          if (relayWsRef.current && relayWsRef.current.readyState === WebSocket.OPEN) {
+            try {
+              relayWsRef.current.send(
+                JSON.stringify({
+                  type: 'browser_snapshot',
+                  latencyMs: scanResult.latencyMs,
+                  tableConf: Number(activeBounds.confidence.toFixed(2)),
+                  snapshot: finalSnap,
+                }),
+              );
+            } catch {
+              // ignore
+            }
+          }
+        }
         const heroTxt = finalSnap.heroCards.map((c) => c.rank + c.suit).join(' ') || '-';
         const boardTxt = finalSnap.boardCards.map((c) => c.rank + c.suit).join(' ') || '-';
         const actBar = scanResult.snapshot.actionBar;
