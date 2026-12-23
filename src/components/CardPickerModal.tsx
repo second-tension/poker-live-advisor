@@ -25,7 +25,7 @@ export const CardPickerModal: React.FC<CardPickerModalProps> = ({
   onSelect,
   onClose,
 }) => {
-  const [selectedSuit, setSelectedSuit] = useState<Suit>(currentCard?.suit ?? 's');
+  const [quickSuit, setQuickSuit] = useState<Suit>(currentCard?.suit ?? 's');
   const [selectedRank, setSelectedRank] = useState<Rank | null>(currentCard?.rank ?? null);
   const usedKeys = new Set(usedCards.map((c) => `${c.rank}${c.suit}`));
 
@@ -35,6 +35,60 @@ export const CardPickerModal: React.FC<CardPickerModalProps> = ({
     if (usedKeys.has(key) && !isCurrent) return;
     onSelect({ rank, suit });
     onClose();
+  };
+
+  // Keyboard shortcuts on PC: A,K,Q,J,T/0,9..2 + S/H/D/C or 1-4 to pick in < 0.5s without moving mouse!
+  React.useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const k = e.key.toUpperCase();
+      if (k === 'ESCAPE') {
+        onClose();
+        return;
+      }
+      if (k === 'BACKSPACE' || k === 'DELETE') {
+        onSelect(null);
+        onClose();
+        return;
+      }
+      if (k === 'S') {
+        if (selectedRank) commitCard(selectedRank, 's');
+        else setQuickSuit('s');
+        return;
+      }
+      if (k === 'H') {
+        if (selectedRank) commitCard(selectedRank, 'h');
+        else setQuickSuit('h');
+        return;
+      }
+      if (k === 'D') {
+        if (selectedRank) commitCard(selectedRank, 'd');
+        else setQuickSuit('d');
+        return;
+      }
+      if (k === 'C') {
+        if (selectedRank) commitCard(selectedRank, 'c');
+        else setQuickSuit('c');
+        return;
+      }
+      const mappedRank: Rank | null =
+        k === '0' || k === 'T'
+          ? 'T'
+          : (RANKS.includes(k as Rank) ? (k as Rank) : null);
+      if (mappedRank) {
+        setSelectedRank(mappedRank);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  const selectedSuit = quickSuit;
+  const setSelectedSuit = (suit: Suit) => {
+    setQuickSuit(suit);
+    // 1-tap suit flip when editing an existing card whose rank is already right (2-color deck red/black)!
+    if (currentCard && selectedRank === currentCard.rank && suit !== currentCard.suit) {
+      commitCard(selectedRank, suit);
+    }
   };
 
   return (

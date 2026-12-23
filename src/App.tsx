@@ -866,6 +866,20 @@ export function App() {
       source: 'manual',
     };
     ingestSnapshot(updated, true);
+    if (!localAgentActive && relayWsRef.current && relayWsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        relayWsRef.current.send(
+          JSON.stringify({
+            type: 'browser_snapshot',
+            latencyMs: 0,
+            tableConf: 1,
+            snapshot: updated,
+          }),
+        );
+      } catch {
+        // ignore
+      }
+    }
   };
 
   const handleResetSession = () => {
@@ -1195,6 +1209,60 @@ export function App() {
           </section>
 
           <div className="lg:col-span-5 flex flex-col gap-3">
+            {/* Quick-edit bar: 1-tap instant card correction even while video/screen moves */}
+            <div className="flex flex-wrap items-center justify-between gap-1.5 bg-slate-900/90 border border-slate-800 rounded-xl px-2.5 py-2">
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="text-[11px] font-semibold text-slate-400 mr-1">Modifica:</span>
+                {[0, 1].map((idx) => {
+                  const c = snapshot?.heroCards[idx];
+                  const label = c ? `${c.rank === 'T' ? '10' : c.rank}${c.suit === 'h' ? '♥' : c.suit === 'd' ? '♦' : c.suit === 'c' ? '♣' : '♠'}` : `H${idx + 1}`;
+                  return (
+                    <button
+                      key={`qh-${idx}`}
+                      type="button"
+                      onClick={() => setCardPickerTarget({ type: 'hero', index: idx })}
+                      className={`px-2 py-1 rounded-lg text-xs font-bold border cursor-pointer transition ${
+                        c
+                          ? 'bg-sky-950/70 border-sky-500/50 text-sky-200 hover:border-sky-400'
+                          : 'bg-slate-950 border-slate-700 text-slate-400 hover:border-slate-500'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+                <span className="text-slate-700 mx-0.5">|</span>
+                {[0, 1, 2, 3, 4].map((idx) => {
+                  const c = snapshot?.boardCards[idx];
+                  const slot = idx < 3 ? `F${idx + 1}` : idx === 3 ? 'T' : 'R';
+                  const label = c ? `${c.rank === 'T' ? '10' : c.rank}${c.suit === 'h' ? '♥' : c.suit === 'd' ? '♦' : c.suit === 'c' ? '♣' : '♠'}` : slot;
+                  return (
+                    <button
+                      key={`qb-${idx}`}
+                      type="button"
+                      onClick={() => setCardPickerTarget({ type: 'board', index: idx })}
+                      className={`px-1.5 py-1 rounded-lg text-xs font-bold border cursor-pointer transition ${
+                        c
+                          ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-200 hover:border-emerald-400'
+                          : 'bg-slate-950 border-slate-700 text-slate-400 hover:border-slate-500'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+              {(Object.keys(manualOverridesRef.current.hero).length > 0 || Object.keys(manualOverridesRef.current.board).length > 0) && (
+                <button
+                  type="button"
+                  onClick={clearManualOverrides}
+                  className="px-2 py-1 rounded-lg text-[11px] font-semibold bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 cursor-pointer"
+                >
+                  Auto
+                </button>
+              )}
+            </div>
+
             <PokerTableView
               snapshot={snapshot}
               fourColorDeck={fourColorDeck}
