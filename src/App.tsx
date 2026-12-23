@@ -713,7 +713,7 @@ export function App() {
       ws.onclose = () => {
         if (closed) return;
         setLocalAgentConnected(false);
-        setStatusMessage('Agente Locale in attesa su ws://127.0.0.1:8765 (avvia python local-agent/vision_agent.py)...');
+        setStatusMessage(`Agente Locale in attesa su ${wsUrl} (avvia python local-agent/vision_agent.py)...`);
         reconnectTimer = window.setTimeout(connect, 1500);
       };
     };
