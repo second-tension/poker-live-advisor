@@ -237,6 +237,9 @@ export function matchRankFast(
   const sample = resampleMask(mask, maskWidth, box);
   let bestRank: Rank | null = null;
   let bestScore = 0;
+  // Track the best score achieved by a DIFFERENT rank so we can measure how
+  // ambiguous the winner is (small margin => easy to misread => low trust).
+  let runnerUpScore = 0;
 
   for (const tpl of templates) {
     let intersection = 0;
@@ -260,12 +263,27 @@ export function matchRankFast(
 
     const score = iou * 0.65 + acc * 0.35 - arPenalty;
     if (score > bestScore) {
+      if (bestRank !== null && tpl.rank !== bestRank) runnerUpScore = bestScore;
       bestScore = score;
       bestRank = tpl.rank;
+    } else if (bestRank !== null && tpl.rank !== bestRank && score > runnerUpScore) {
+      runnerUpScore = score;
     }
   }
 
-  return bestRank ? { rank: bestRank, score: Number(bestScore.toFixed(3)) } : null;
+  if (!bestRank) return null;
+  // Confidence collapse on ambiguity: when a different rank scores almost as
+  // high as the winner (margin < 0.05), the glyph is genuinely confusable
+  // (6/Q/8, T/J, K/clipped-10, ...). Dampen the reported score so the caller's
+  // fast-accept thresholds fail and the temporal consensus gate (screenReader)
+  // demands a second agreeing frame before committing — never a single-frame guess.
+  const margin = bestScore - runnerUpScore;
+  let finalScore = bestScore;
+  if (runnerUpScore > 0 && margin < 0.05) {
+    finalScore = bestScore - (0.05 - margin) * 1.6;
+  }
+
+  return { rank: bestRank, score: Number(Math.max(0, finalScore).toFixed(3)) };
 }
 
 function getDigitTemplates(): CharTemplate[] {

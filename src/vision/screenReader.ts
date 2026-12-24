@@ -38,6 +38,19 @@ export class ScreenTableReader {
   private cachedCardDebugs = new Map<string, CardReadDebug>();
   private lastDealerSeat: number | null = null;
   private betNullStreak: number[] = [0, 0, 0, 0, 0, 0];
+  // Per-slot consensus buffer: a card entering an empty slot (or replacing a
+  // different committed card) must either arrive with high confidence OR be
+  // confirmed by two consecutive agreeing frames before it is committed.
+  // This kills "wrong card on the first read" without adding perceptible delay
+  // (~1 extra poll ≈ 45 ms).
+  private heroPending: Array<{ sig: string; count: number } | null> = [null, null];
+  private boardPending: Array<{ sig: string; count: number } | null> = [
+    null,
+    null,
+    null,
+    null,
+    null,
+  ];
   private cachedActionBar: HeroActionBarState = {
     hasTurn: false,
     isBlack: true,
@@ -61,6 +74,8 @@ export class ScreenTableReader {
     this.cachedCardDebugs.clear();
     this.lastDealerSeat = null;
     this.betNullStreak = [0, 0, 0, 0, 0, 0];
+    this.heroPending = [null, null];
+    this.boardPending = [null, null, null, null, null];
     this.cachedActionBar = {
       hasTurn: false,
       isBlack: true,
@@ -71,6 +86,48 @@ export class ScreenTableReader {
       betAmount: null,
       labels: [],
     };
+  }
+
+  /**
+   * Decides whether a freshly-read card should be committed to a slot.
+   *
+   * Commit immediately when:
+   *  - the slot is empty and the read is high-confidence (first-read trust), OR
+   *  - the read repeats the already-committed card (idempotent refresh), OR
+   *  - a forced full scan / calibration pass is running.
+   *
+   * Otherwise (low-confidence first read, OR a candidate that disagrees with the
+   * committed card) require the SAME card on two consecutive frames before
+   * committing. Returns the card to store, or the previous value to keep.
+   */
+  private commitCardWithConsensus(
+    prev: Card | null,
+    next: Card,
+    confidence: number,
+    pending: { sig: string; count: number } | null,
+    highConfThreshold: number,
+    force: boolean,
+  ): { card: Card | null; pending: { sig: string; count: number } | null } {
+    const sig = `${next.rank}${next.suit}`;
+    const prevSig = prev ? `${prev.rank}${prev.suit}` : null;
+
+    if (force || sig === prevSig) {
+      return { card: next, pending: null };
+    }
+
+    // High-confidence first read into an empty slot: trust it immediately.
+    if (prev === null && confidence >= highConfThreshold) {
+      return { card: next, pending: null };
+    }
+
+    // Accumulate consecutive agreement for this candidate.
+    const nextCount = pending && pending.sig === sig ? pending.count + 1 : 1;
+    if (nextCount >= 2) {
+      return { card: next, pending: null };
+    }
+    // Not yet confirmed: keep the already-committed card (or stay empty) and
+    // remember the candidate so the next agreeing frame commits it.
+    return { card: prev, pending: { sig, count: nextCount } };
   }
 
   public async scanFrame(
@@ -403,27 +460,55 @@ export class ScreenTableReader {
       Promise.all(
         cardRois.map(async (roi) => {
           if (roi.category === 'hero_card' && roi.cardIndex !== undefined) {
+            const idx = roi.cardIndex;
             const dbg = await readCardRoiWithDebug(canvas, liveFastCard(roi), options.fourColorDeck);
             this.cachedCardDebugs.set(roi.id, dbg);
             if (!dbg.hasCard) {
-              this.cachedHeroCards[roi.cardIndex] = null;
+              this.cachedHeroCards[idx] = null;
+              this.heroPending[idx] = null;
             } else if (dbg.detectedCard) {
-              const prev = this.cachedHeroCards[roi.cardIndex];
-              // Stability lock: once a Hero card is read with solid template confidence (>= 64%),
-              // don't flip its rank/suit on a single low-confidence noisy frame (< 58%) while the card stays face-up!
-              if (!prev || dbg.confidence >= 58 || options.forceFullScan) {
-                this.cachedHeroCards[roi.cardIndex] = dbg.detectedCard;
+              // Two-gate stability:
+              //  (1) consensus gate — a card entering an empty slot or disagreeing
+              //      with the committed card must be high-confidence OR confirmed
+              //      on 2 consecutive frames (kills wrong-on-first-read);
+              //  (2) legacy lock — never flip an already-read card on a single
+              //      sub-58% noisy frame.
+              const prev = this.cachedHeroCards[idx];
+              const res = this.commitCardWithConsensus(
+                prev,
+                dbg.detectedCard,
+                dbg.confidence,
+                this.heroPending[idx],
+                72,
+                Boolean(options.forceFullScan),
+              );
+              this.heroPending[idx] = res.pending;
+              const allowReplace = !prev || dbg.confidence >= 58 || options.forceFullScan;
+              if (allowReplace && res.card !== prev) {
+                this.cachedHeroCards[idx] = res.card;
               }
             }
           } else if (roi.category === 'board_card' && roi.cardIndex !== undefined) {
+            const idx = roi.cardIndex;
             const dbg = await readCardRoiWithDebug(canvas, liveFastCard(roi), options.fourColorDeck);
             this.cachedCardDebugs.set(roi.id, dbg);
             if (!dbg.hasCard) {
-              this.cachedBoardCards[roi.cardIndex] = null;
+              this.cachedBoardCards[idx] = null;
+              this.boardPending[idx] = null;
             } else if (dbg.detectedCard) {
-              const prev = this.cachedBoardCards[roi.cardIndex];
-              if (!prev || dbg.confidence >= 60 || options.forceFullScan) {
-                this.cachedBoardCards[roi.cardIndex] = dbg.detectedCard;
+              const prev = this.cachedBoardCards[idx];
+              const res = this.commitCardWithConsensus(
+                prev,
+                dbg.detectedCard,
+                dbg.confidence,
+                this.boardPending[idx],
+                74,
+                Boolean(options.forceFullScan),
+              );
+              this.boardPending[idx] = res.pending;
+              const allowReplace = !prev || dbg.confidence >= 60 || options.forceFullScan;
+              if (allowReplace && res.card !== prev) {
+                this.cachedBoardCards[idx] = res.card;
               }
             }
           }

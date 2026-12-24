@@ -1358,6 +1358,17 @@ export async function readPokerStarsActionBar(
     state.canCheck = false;
   }
 
+  // Semantic bet/raise reconciliation (does NOT depend on the noisy "Bet" vs "Raise to"
+  // word OCR, only on the structural button layout which is read far more reliably):
+  //  - If Hero is facing a wager (a Call button with amount, OR no free Check), the
+  //    aggressive button MUST be a RAISE.
+  //  - If Hero can Check for free and owes nothing, the aggressive button MUST be a BET.
+  // This removes the "is it bet or raise?" ambiguity that previously flipped on glyph noise.
+  if (state.betAction !== null && state.betAction !== 'allin') {
+    const facingWager = (state.callAmount !== null && state.callAmount > 0) || (!state.canCheck && state.canFold);
+    state.betAction = facingWager ? 'raise' : state.canCheck ? 'bet' : state.betAction;
+  }
+
   const toCall = state.canCheck ? 0 : state.callAmount;
   const anyButtonParsed =
     state.canFold || state.canCheck || state.callAmount !== null || state.betAction !== null;
