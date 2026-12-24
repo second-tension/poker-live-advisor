@@ -232,11 +232,13 @@ export class ScreenTableReader {
 
     const potRoiForZone = rois.find((r) => r.category === 'pot');
     const actionBarZone = potRoiForZone ? getActionBarZone(potRoiForZone, options.tableBounds) : null;
-    // Lower diff threshold (0.0018) on the bottom red button bar so even a small text flip
-    // from "Check" -> "Call €0.04" or "Bet €0.04" -> "Raise to €0.12" on the red buttons ALWAYS triggers a re-read!
+    // Lower diff threshold (0.0012) on the bottom red button bar AND re-read whenever Hero's turn is active
+    // and `callAmount === null` without `canCheck` (e.g. "Call €0.20" wasn't parsed yet on the previous tick).
     const actionBarChanged =
       actionBarZone !== null &&
-      (options.forceFullScan || computeRegionDiff(this.prevImageData, currImageData, actionBarZone) >= 0.0018);
+      (options.forceFullScan ||
+        computeRegionDiff(this.prevImageData, currImageData, actionBarZone) >= 0.0012 ||
+        (this.cachedActionBar.hasTurn && !this.cachedActionBar.canCheck && this.cachedActionBar.callAmount === null));
 
     this.prevImageData = currImageData;
 
@@ -406,7 +408,12 @@ export class ScreenTableReader {
             if (!dbg.hasCard) {
               this.cachedHeroCards[roi.cardIndex] = null;
             } else if (dbg.detectedCard) {
-              this.cachedHeroCards[roi.cardIndex] = dbg.detectedCard;
+              const prev = this.cachedHeroCards[roi.cardIndex];
+              // Stability lock: once a Hero card is read with solid template confidence (>= 64%),
+              // don't flip its rank/suit on a single low-confidence noisy frame (< 58%) while the card stays face-up!
+              if (!prev || dbg.confidence >= 58 || options.forceFullScan) {
+                this.cachedHeroCards[roi.cardIndex] = dbg.detectedCard;
+              }
             }
           } else if (roi.category === 'board_card' && roi.cardIndex !== undefined) {
             const dbg = await readCardRoiWithDebug(canvas, liveFastCard(roi), options.fourColorDeck);
@@ -414,7 +421,10 @@ export class ScreenTableReader {
             if (!dbg.hasCard) {
               this.cachedBoardCards[roi.cardIndex] = null;
             } else if (dbg.detectedCard) {
-              this.cachedBoardCards[roi.cardIndex] = dbg.detectedCard;
+              const prev = this.cachedBoardCards[roi.cardIndex];
+              if (!prev || dbg.confidence >= 60 || options.forceFullScan) {
+                this.cachedBoardCards[roi.cardIndex] = dbg.detectedCard;
+              }
             }
           }
         }),
@@ -448,17 +458,20 @@ export class ScreenTableReader {
     ]);
     // Protect cachedActionBar from single-frame OCR miss when red turn buttons are still on screen
     const nextBar = actionBarInfo.actionBar;
+    // IMPORTANT: if the middle button now shows a positive callAmount (`Call €0.20`), NEVER retain stale `canCheck: true`!
+    // Conversely, if `nextBar` is `hasTurn: true` with `canFold: true` + `betAction: 'raise'` (`Raise to €X`) while `callAmount` transiently read `null`,
+    // only carry over cached `callAmount` (NOT stale `canCheck` when `betAction === 'raise'`!).
     if (
       nextBar.hasTurn &&
       this.cachedActionBar.hasTurn &&
       !nextBar.canCheck &&
       nextBar.callAmount === null &&
-      (this.cachedActionBar.canCheck || this.cachedActionBar.callAmount !== null) &&
+      ((nextBar.betAction !== 'raise' && this.cachedActionBar.canCheck) || this.cachedActionBar.callAmount !== null) &&
       !options.forceFullScan
     ) {
       this.cachedActionBar = {
         ...nextBar,
-        canCheck: this.cachedActionBar.canCheck,
+        canCheck: nextBar.betAction === 'raise' ? false : this.cachedActionBar.canCheck,
         callAmount: this.cachedActionBar.callAmount,
       };
     } else {

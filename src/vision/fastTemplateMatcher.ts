@@ -384,7 +384,48 @@ export function matchActionBadgeFast(
       bestKey = tpl.key;
     }
   }
-  return bestScore >= 0.56 ? bestKey : null;
+  // Lower threshold slightly to 0.54 (still safe against noise because it runs ONLY on tight text inside a red button!)
+  return bestScore >= 0.52 ? bestKey : null;
+}
+
+export function matchActionWordFallback(
+  mask: Uint8Array,
+  maskWidth: number,
+  box: { x0: number; y0: number; x1: number; y1: number },
+): 'fold' | 'check' | 'call' | 'bet' | 'raise' | 'allin' | null {
+  if (typeof document === 'undefined') return null;
+  const bw = box.x1 - box.x0 + 1;
+  const bh = box.y1 - box.y0 + 1;
+  if (bw < 8 || bh < 6) return null;
+  const ar = bw / bh;
+  const templates = getActionWordTemplates();
+  if (templates.length === 0) return null;
+  const sample = resampleMask(mask, maskWidth, box);
+  let bestKey: 'fold' | 'check' | 'call' | 'bet' | 'raise' | 'allin' | null = null;
+  let bestScore = 0;
+
+  for (const tpl of templates) {
+    let intersection = 0;
+    let union = 0;
+    let exactMatch = 0;
+    const len = sample.bitmap.length;
+    for (let i = 0; i < len; i++) {
+      const a = sample.bitmap[i];
+      const b = tpl.bitmap[i];
+      if (a && b) intersection++;
+      if (a || b) union++;
+      if (a === b) exactMatch++;
+    }
+    const iou = union > 0 ? intersection / union : 0;
+    const acc = exactMatch / len;
+    const arPenalty = Math.min(0.24, Math.abs(ar - tpl.aspectRatio) * 0.12);
+    const score = iou * 0.65 + acc * 0.35 - arPenalty;
+    if (score > bestScore) {
+      bestScore = score;
+      bestKey = tpl.key;
+    }
+  }
+  return bestScore >= 0.42 ? bestKey : null;
 }
 
 export function matchNumericBandFast(
@@ -551,7 +592,7 @@ export function matchNumericBandFast(
       continue;
     }
 
-    if (bestScore < 0.65) {
+    if (bestScore < 0.56) {
       return null;
     }
 

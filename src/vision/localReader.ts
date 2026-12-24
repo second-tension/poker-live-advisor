@@ -974,25 +974,26 @@ export async function readPokerStarsActionBar(
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const p = (y * w + x) * 4;
-      const r = img.data[p];
-      const g = img.data[p + 1];
-      const b = img.data[p + 2];
-      const sat = Math.max(r, g, b) - Math.min(r, g, b);
-      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      if (sat < 52 && lum >= 160) {
-        let nearRed = false;
-        for (let dy = -6; dy <= 6 && !nearRed; dy += 3) {
-          const ny = Math.max(0, Math.min(h - 1, y + dy));
-          for (let dx = -10; dx <= 10; dx += 5) {
-            const nx = Math.max(0, Math.min(w - 1, x + dx));
-            if (redRowMask[ny * w + nx]) {
-              nearRed = true;
-              break;
+        const r = img.data[p];
+        const g = img.data[p + 1];
+        const b = img.data[p + 2];
+        const sat = Math.max(r, g, b) - Math.min(r, g, b);
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        // Support crisp white text AND slightly anti-aliased off-white text on dark crimson red buttons (`sat < 72 && lum >= 138`)
+        if (sat < 72 && lum >= 138) {
+          let nearRed = false;
+          for (let dy = -8; dy <= 8 && !nearRed; dy += 4) {
+            const ny = Math.max(0, Math.min(h - 1, y + dy));
+            for (let dx = -12; dx <= 12; dx += 4) {
+              const nx = Math.max(0, Math.min(w - 1, x + dx));
+              if (redRowMask[ny * w + nx]) {
+                nearRed = true;
+                break;
+              }
             }
           }
+          if (nearRed) mask[y * w + x] = 1;
         }
-        if (nearRed) mask[y * w + x] = 1;
-      }
     }
   }
 
@@ -1145,12 +1146,13 @@ export async function readPokerStarsActionBar(
 
     if (lineBands.length === 0) continue;
 
+    // If an entire line inside a red button contains BOTH a label AND digits on 1 line OR 2 lines, parse BOTH word and numeric value cleanly!
     let resolved = false;
     if (lineBands.length >= 2) {
       // 2-line button: top line is action word ("Call", "Check", "Raise to", "Bet", "All In"), bottom line is amount ("€0.04", "€0.12")
       const topAct = matchActionBadgeFast(mask, w, lineBands[0]);
       const botNum = matchNumericBandFast(mask, w, lineBands[1]);
-      if (topAct === 'fold') {
+      if (topAct === 'fold' && !botNum) {
         state.canFold = true;
         state.labels.push('Fold');
         resolved = true;
@@ -1158,8 +1160,8 @@ export async function readPokerStarsActionBar(
         state.canCheck = true;
         state.labels.push('Check');
         resolved = true;
-      } else if ((topAct === 'call' || (topAct === 'check' && botNum)) && botNum) {
-        // A 2-line PokerStars button with a € amount on line 2 can NEVER be "Check": it is "Call €X.XX"
+      } else if (botNum && (topAct === 'call' || topAct === 'check' || (!topAct && !state.canFold && state.callAmount === null && filteredButtonBoxes.indexOf(bb) === 1))) {
+        // A 2-line PokerStars button with a € amount on line 2 (and not Bet/Raise/All-In) is ALWAYS "Call €X.XX", NEVER "Check"!
         state.callAmount = botNum.value;
         state.labels.push(`Call ${botNum.value}`);
         resolved = true;
@@ -1168,16 +1170,42 @@ export async function readPokerStarsActionBar(
         state.betAmount = botNum.value;
         state.labels.push(`${topAct} ${botNum.value}`);
         resolved = true;
+      } else if (botNum && filteredButtonBoxes.indexOf(bb) >= 1) {
+        // Even if action word is fuzzy, middle button with € amount is Call and rightmost button with € amount is Bet/Raise!
+        const btnIdx = filteredButtonBoxes.indexOf(bb);
+        if (filteredButtonBoxes.length === 3 && btnIdx === 1) {
+          state.callAmount = botNum.value;
+          state.labels.push(`Call ${botNum.value}`);
+          resolved = true;
+        } else if (btnIdx === filteredButtonBoxes.length - 1) {
+          state.betAction = state.callAmount !== null ? 'raise' : 'bet';
+          state.betAmount = botNum.value;
+          state.labels.push(`${state.betAction} ${botNum.value}`);
+          resolved = true;
+        }
       }
     } else {
       // 1-line button: either single word ("Fold", "Check", "Bet", "All In") or "Call €0.04" / "Raise to €0.12"
       const lb = lineBands[0];
-      const wholeAct = matchActionBadgeFast(mask, w, lb);
+    const { left, right } = splitSingleLine(lb);
+    const rightNumDirect = right ? matchNumericBandFast(mask, w, right) : null;
+    const rightSecondSplit = right && !rightNumDirect ? splitSingleLine(right) : { left: null, right: null };
+    const rightNumNested = rightSecondSplit.right ? matchNumericBandFast(mask, w, rightSecondSplit.right) : null;
+    const rightMostIsolate = !rightNumDirect && !rightNumNested
+      ? isolateRightmostNumericWord(mask, w, lb)
+      : null;
+    const rightMostNum =
+      rightMostIsolate && rightMostIsolate.x0 > lb.x0 + Math.floor((lb.x1 - lb.x0) * 0.30)
+        ? matchNumericBandFast(mask, w, rightMostIsolate)
+        : null;
+    const singleLineNum = rightNumDirect ?? rightNumNested ?? rightMostNum;
+
+    const wholeAct = !singleLineNum ? matchActionBadgeFast(mask, w, lb) : null;
       if (wholeAct === 'fold') {
         state.canFold = true;
         state.labels.push('Fold');
         resolved = true;
-      } else if (wholeAct === 'check') {
+      } else if (wholeAct === 'check' && !singleLineNum) {
         state.canCheck = true;
         state.labels.push('Check');
         resolved = true;
@@ -1185,31 +1213,33 @@ export async function readPokerStarsActionBar(
         state.betAction = wholeAct;
         state.labels.push(wholeAct);
         resolved = true;
-      } else {
-        const { left, right } = splitSingleLine(lb);
-        if (left && right) {
-          const leftAct = matchActionBadgeFast(mask, w, left);
-          const rightNum = matchNumericBandFast(mask, w, right);
-          if (leftAct === 'call' && rightNum) {
-            state.callAmount = rightNum.value;
-            state.labels.push(`Call ${rightNum.value}`);
+      } else if (singleLineNum) {
+        const leftBox =
+          left ??
+          (rightMostIsolate
+            ? { x0: lb.x0, y0: lb.y0, x1: Math.max(lb.x0, rightMostIsolate.x0 - 2), y1: lb.y1 }
+            : null);
+        const leftAct = leftBox ? matchActionBadgeFast(mask, w, leftBox) : null;
+        if (leftAct === 'call' || leftAct === 'check') {
+          state.callAmount = singleLineNum.value;
+          state.labels.push(`Call ${singleLineNum.value}`);
+          resolved = true;
+        } else if (leftAct === 'bet' || leftAct === 'raise' || leftAct === 'allin') {
+          state.betAction = leftAct;
+          state.betAmount = singleLineNum.value;
+          state.labels.push(`${leftAct} ${singleLineNum.value}`);
+          resolved = true;
+        } else {
+          const btnIdx = filteredButtonBoxes.indexOf(bb);
+          if (filteredButtonBoxes.length === 3 && btnIdx === 1) {
+            state.callAmount = singleLineNum.value;
+            state.labels.push(`Call ${singleLineNum.value}`);
             resolved = true;
-          } else if ((leftAct === 'bet' || leftAct === 'raise' || leftAct === 'allin') && rightNum) {
-            state.betAction = leftAct;
-            state.betAmount = rightNum.value;
-            state.labels.push(`${leftAct} ${rightNum.value}`);
+          } else if (btnIdx === filteredButtonBoxes.length - 1) {
+            state.betAction = state.callAmount !== null ? 'raise' : 'bet';
+            state.betAmount = singleLineNum.value;
+            state.labels.push(`${state.betAction} ${singleLineNum.value}`);
             resolved = true;
-          } else if (leftAct === 'raise' && !rightNum) {
-            // Handle "Raise to €0.12" where "Raise" and "to €0.12" split at first space
-            const secondSplit = splitSingleLine(right);
-            const amtBox = secondSplit.right ?? right;
-            const num2 = matchNumericBandFast(mask, w, amtBox);
-            if (num2) {
-              state.betAction = 'raise';
-              state.betAmount = num2.value;
-              state.labels.push(`raise ${num2.value}`);
-              resolved = true;
-            }
           }
         }
       }
@@ -1254,18 +1284,44 @@ export async function readPokerStarsActionBar(
 
     for (const bb of unresolvedButtons) {
       let raw = '';
+      const btnIdx = filteredButtonBoxes.indexOf(bb);
+      const numBox =
+        bb.lineBands.length >= 2
+          ? bb.lineBands[1]
+          : (() => {
+              const sp = splitSingleLine(bb.lineBands[0]);
+              if (sp.right) {
+                const sp2 = splitSingleLine(sp.right);
+                return sp2.right ?? sp.right;
+              }
+              return isolateRightmostNumericWord(mask, w, bb.lineBands[0]);
+            })();
+      const fastNumInBtn = numBox ? matchNumericBandFast(mask, w, numBox) : null;
+      // IMPORTANT: in live mode (`skipSlowOcr`), ONLY skip Tesseract if we don't desperately need the Call/Raise amount;
+      // if `fastNumInBtn` is null on a 2-line button or a middle/right button when `filteredButtonBoxes.length === 3`, allow fast single-line numeric check OR fallback!
       if (bb.lineBands.length >= 2) {
         // Read top line (action word) and bottom line (amount) separately so stacked lines don't scramble LSTM!
         const topFast = matchActionBadgeFast(mask, w, bb.lineBands[0]);
         const topTxt = topFast ?? (potRoi?.skipSlowOcr ? '' : await recognizeMaskBox('action', bb.lineBands[0]));
-        const botFast = matchNumericBandFast(mask, w, bb.lineBands[1]);
+        const botFast = fastNumInBtn;
         const botTxt = botFast ? String(botFast.value) : (potRoi?.skipSlowOcr ? '' : await recognizeMaskBox('num', bb.lineBands[1]));
-        raw = `${topTxt} ${botTxt}`.trim();
+        if (botFast && !topFast) {
+          if (filteredButtonBoxes.length === 3 && btnIdx === 1) raw = `Call ${botFast.value}`;
+          else if (btnIdx === filteredButtonBoxes.length - 1) raw = `${state.callAmount !== null ? 'Raise' : 'Bet'} ${botFast.value}`;
+          else raw = `${topTxt} ${botTxt}`.trim();
+        } else {
+          raw = `${topTxt} ${botTxt}`.trim();
+        }
       } else {
         const tight = findTightForegroundBox(mask, w, h, bb);
         if (!tight) continue;
         const fastSingle = matchActionBadgeFast(mask, w, tight);
-        raw = fastSingle ?? (potRoi?.skipSlowOcr ? '' : await recognizeMaskBox('action', tight));
+        if (fastNumInBtn && !fastSingle) {
+          if (filteredButtonBoxes.length === 3 && btnIdx === 1) raw = `Call ${fastNumInBtn.value}`;
+          else if (btnIdx === filteredButtonBoxes.length - 1) raw = `${state.callAmount !== null ? 'Raise' : 'Bet'} ${fastNumInBtn.value}`;
+        } else {
+          raw = fastSingle ?? (potRoi?.skipSlowOcr ? '' : await recognizeMaskBox('action', tight));
+        }
       }
       const lower = raw.toLowerCase();
       if (!raw) continue;
@@ -1288,7 +1344,18 @@ export async function readPokerStarsActionBar(
         state.betAction = 'bet';
         if (validAmt !== null) state.betAmount = validAmt;
       }
+      if (state.canCheck && (state.callAmount !== null || state.betAction === 'raise')) {
+        state.canCheck = false;
+      }
     }
+  }
+
+  // Final safety invariant: if any button parsed `callAmount > 0` OR `betAction === 'raise'`, Hero CANNOT check for free!
+  if (state.callAmount !== null && state.callAmount > 0) {
+    state.canCheck = false;
+  }
+  if (state.betAction === 'raise' && state.canCheck) {
+    state.canCheck = false;
   }
 
   const toCall = state.canCheck ? 0 : state.callAmount;

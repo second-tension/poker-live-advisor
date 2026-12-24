@@ -296,5 +296,37 @@ describe('Local Vision Reader Helpers', () => {
     });
     expect(callOverCheckAdvice.action).toBe('FOLD');
     expect(callOverCheckAdvice.potOddsPct).toBeCloseTo((0.04 / (0.14 + 0.04)) * 100, 1);
+
+    // If red action bar shows Fold + Raise to €0.40 without Check (even if callAmount transiently missed), NEVER recommend CHECK!
+    const raiseBarNoFreeCheck = generateOperationalAdvice({
+      snapshot: {
+        ...snapshot,
+        pot: 0.30,
+        heroCards: [
+          { rank: '9', suit: 'c' },
+          { rank: '4', suit: 'd' },
+        ],
+        boardCards: [
+          { rank: 'A', suit: 's' },
+          { rank: 'K', suit: 'h' },
+          { rank: '7', suit: 'c' },
+        ],
+        actionBar: {
+          hasTurn: true,
+          isBlack: false,
+          canFold: true,
+          canCheck: false,
+          callAmount: null,
+          betAction: 'raise',
+          betAmount: 0.40,
+          labels: ['Fold', 'Raise to 0.40'],
+        },
+      },
+      street: 'flop',
+      actions: [],
+      opponentStats: new Map(),
+    });
+    expect(raiseBarNoFreeCheck.action).not.toBe('CHECK');
+    expect(raiseBarNoFreeCheck.potOddsPct).toBeGreaterThan(0);
   });
 });

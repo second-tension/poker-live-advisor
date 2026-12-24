@@ -131,14 +131,25 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
   const maxCurrentBet = Math.max(...snapshot.seats.map((s) => s.bet), 0);
   const heroBet = hero?.bet ?? 0;
   // When PokerStars' bottom action bar is actively visible on Hero's turn, prefer its exact Check (0) or Call €X.XX amount!
-  const actionBarToCall =
-    snapshot.actionBar?.hasTurn
-      ? snapshot.actionBar.callAmount !== null
-        ? snapshot.actionBar.callAmount
-        : snapshot.actionBar.canCheck
-          ? 0
-          : null
-      : null;
+    // When Hero faces a red action bar WITHOUT `canCheck` (`hasTurn && !canCheck`), and `callAmount === null`:
+    // check `betAction === 'raise'` or `canFold` -> NEVER default silently to `toCall = 0` (`CHECK`) if `hasTurn && !canCheck && (canFold || betAction === 'raise')` and we can infer `toCall` from `maxCurrentBet` or `0.5 * pot`!
+    const barBlocksFreeCheck =
+      snapshot.actionBar?.hasTurn &&
+      !snapshot.actionBar.canCheck &&
+      snapshot.actionBar.callAmount === null &&
+      (snapshot.actionBar.canFold || snapshot.actionBar.betAction === 'raise');
+    const actionBarToCall =
+      snapshot.actionBar?.hasTurn
+        ? snapshot.actionBar.callAmount !== null
+          ? snapshot.actionBar.callAmount
+          : snapshot.actionBar.canCheck
+            ? 0
+            : barBlocksFreeCheck && maxCurrentBet > heroBet
+              ? maxCurrentBet - heroBet
+              : barBlocksFreeCheck && snapshot.actionBar.betAmount !== null && snapshot.actionBar.betAmount > 0
+                ? Math.max(bb, Number((snapshot.actionBar.betAmount * 0.4).toFixed(2)))
+                : null
+        : null;
   // If an opponent flashed BET / RAISE / ALLIN on the current street, even before their exact bet chip amount is OCR'd,
   // treat `toCall` as at least 1 BB (or pot * 0.5 fallback if `maxCurrentBet === 0`) so Hero is NEVER wrongly told "CHECK (Free)" when facing a bet/raise!
   const activeBettingOpp = activeOpponents.find(
@@ -147,12 +158,15 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
       o.lastAction === 'raise' ||
       o.lastAction === 'allin',
   );
+  const barShowsCheck = Boolean(snapshot.actionBar?.hasTurn && snapshot.actionBar.canCheck && snapshot.actionBar.callAmount === null);
   const inferredOpponentBet =
-    actionBarToCall === null && maxCurrentBet <= heroBet && activeBettingOpp
+    !barShowsCheck && actionBarToCall === null && maxCurrentBet <= heroBet && activeBettingOpp
       ? activeBettingOpp.lastAction === 'allin'
         ? Math.max(bb, activeBettingOpp.stack || snapshot.pot)
         : Math.max(bb, Number((snapshot.pot * 0.5).toFixed(2)))
-      : 0;
+      : !barShowsCheck && barBlocksFreeCheck && actionBarToCall === null && maxCurrentBet <= heroBet
+        ? Math.max(bb, Number((snapshot.pot * 0.5).toFixed(2)))
+        : 0;
   const effectiveMaxBet = Math.max(maxCurrentBet, inferredOpponentBet);
   const rawToCall =
     actionBarToCall !== null
