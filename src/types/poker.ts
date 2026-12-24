@@ -155,6 +155,7 @@ export interface RoiBox {
   h: number; // normalized 0..1
   seatIndex?: number;
   cardIndex?: number;
+  skipSlowOcr?: boolean;
 }
 
 export interface VisualPreset {

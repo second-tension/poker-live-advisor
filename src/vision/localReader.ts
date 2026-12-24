@@ -821,6 +821,7 @@ export async function readSeatActionBadge(
 
   const fastBadge = matchActionBadgeFast(trimmedMask, width, topBand);
   if (fastBadge) return fastBadge;
+  if (roi.skipSlowOcr) return null;
 
   const bw = Math.max(1, topBand.x1 - topBand.x0 + 1);
   const bh = Math.max(1, topBand.y1 - topBand.y0 + 1);
@@ -1256,14 +1257,15 @@ export async function readPokerStarsActionBar(
       if (bb.lineBands.length >= 2) {
         // Read top line (action word) and bottom line (amount) separately so stacked lines don't scramble LSTM!
         const topFast = matchActionBadgeFast(mask, w, bb.lineBands[0]);
-        const topTxt = topFast ?? (await recognizeMaskBox('action', bb.lineBands[0]));
+        const topTxt = topFast ?? (potRoi?.skipSlowOcr ? '' : await recognizeMaskBox('action', bb.lineBands[0]));
         const botFast = matchNumericBandFast(mask, w, bb.lineBands[1]);
-        const botTxt = botFast ? String(botFast.value) : await recognizeMaskBox('num', bb.lineBands[1]);
+        const botTxt = botFast ? String(botFast.value) : (potRoi?.skipSlowOcr ? '' : await recognizeMaskBox('num', bb.lineBands[1]));
         raw = `${topTxt} ${botTxt}`.trim();
       } else {
         const tight = findTightForegroundBox(mask, w, h, bb);
         if (!tight) continue;
-        raw = await recognizeMaskBox('action', tight);
+        const fastSingle = matchActionBadgeFast(mask, w, tight);
+        raw = fastSingle ?? (potRoi?.skipSlowOcr ? '' : await recognizeMaskBox('action', tight));
       }
       const lower = raw.toLowerCase();
       if (!raw) continue;
@@ -1423,6 +1425,21 @@ export async function readNumericRoi(
         return fastNum.value;
       }
     }
+
+  if (roi.skipSlowOcr) {
+    if (fastNum && fastNum.confidence >= 45) {
+      const maxReasonable =
+        roi.category === 'seat_bet'
+          ? Math.max(20, bigBlind * 150)
+          : roi.category === 'pot'
+            ? Math.max(50, bigBlind * 300)
+            : Number.POSITIVE_INFINITY;
+      if (fastNum.value <= maxReasonable && (bigBlind <= 0 || fastNum.value / bigBlind <= 5000)) {
+        return fastNum.value;
+      }
+    }
+    return null;
+  }
 
   if (roi.category === 'seat_bet' && (!fastNum || fastNum.confidence < 45)) {
     return null;
@@ -2840,18 +2857,25 @@ export async function readCardRoiWithDebug(
     return cand;
   };
 
-  // Fast-path <1ms for Hero/Board cards: accept fastMatch >= 0.62 on Hero (`0.68` on Board) WITHOUT ever touching Tesseract WASM,
-  // and if fastMatch is >= 0.52 on Hero (with valid aspect ratio) AND Tesseract hasn't returned anything better, never block on a second Tesseract retry!
+  // Fast-path <1ms for Hero/Board cards: accept fastMatch >= 0.48 on Hero (`0.56` on Board) WITHOUT touching Tesseract WASM,
+  // and on LIVE play ONLY invoke Tesseract if fastMatch failed completely!
   const fastTenValid = fastMatch?.rank !== 'T' || (rankAspectRatio >= 0.62 && isWideTwoDigit);
   const fastEightValid = fastMatch?.rank !== '8' || (rankAspectRatio >= 0.48 && rankAspectRatio <= 0.78 && !isWideTwoDigit);
   const fastJValid = fastMatch?.rank !== 'J' || rankAspectRatio <= 0.72;
   const fastFourValid = fastMatch?.rank !== '4' || rankAspectRatio >= 0.45;
   const fastKValid = fastMatch?.rank !== 'K' || !isWideTwoDigit;
-  const fastThreshold = roi.category === 'hero_card' ? 0.56 : 0.66;
+  const fastThreshold = roi.category === 'hero_card' ? 0.48 : 0.56;
   if (fastMatch && fastMatch.score >= fastThreshold && fastTenValid && fastEightValid && fastJValid && fastFourValid && fastKValid) {
     rank = disambiguateQvs6(fastMatch.rank);
     rawRankText = fastMatch.angle ? `TPL(${fastMatch.angle}°):${rank}` : `TPL:${rank}`;
     confidence = Math.round(fastMatch.score * 100);
+  } else if (roi.skipSlowOcr) {
+    // Live zero-OCR mode: accept best valid fastMatch >= 0.42 immediately in <1ms instead of stalling 500ms-1500ms on Tesseract WASM!
+    if (fastMatch && fastMatch.score >= 0.42 && fastTenValid && fastEightValid && fastJValid && fastFourValid && fastKValid) {
+      rank = disambiguateQvs6(fastMatch.rank);
+      rawRankText = fastMatch.angle ? `TPL~(${fastMatch.angle}°):${rank}` : `TPL~:${rank}`;
+      confidence = Math.round(fastMatch.score * 100);
+    }
   } else {
     const data = await recognizeRankSafe(paddedRankCanvas);
     rawRankText = data.text;
@@ -3279,7 +3303,7 @@ export async function readCardRoiWithDebug(
     rawRankText,
     confidence,
     detectedCard,
-    previewDataUrl: paddedRankCanvas.toDataURL(),
+    previewDataUrl: roi.skipSlowOcr ? undefined : paddedRankCanvas.toDataURL(),
   };
 }
 

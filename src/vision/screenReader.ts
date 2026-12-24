@@ -395,12 +395,13 @@ export class ScreenTableReader {
         ? []
         : betRois;
 
-    // Run cards, action bar, opponent badges, pot, dirty bets, and stacks in a single parallel batch!
+    // In live mode (`!options.forceFullScan`), pass `skipSlowOcr: true` on cards AND numeric/action-bar ROIs so frame latency stays ~5-20ms!
+    const liveFastCard = (r: RoiBox): RoiBox => (options.forceFullScan ? r : { ...r, skipSlowOcr: true });
     const [, actionBarInfo, badgeResults, potReadVal, betResults, stackResults] = await Promise.all([
       Promise.all(
         cardRois.map(async (roi) => {
           if (roi.category === 'hero_card' && roi.cardIndex !== undefined) {
-            const dbg = await readCardRoiWithDebug(canvas, roi, options.fourColorDeck);
+            const dbg = await readCardRoiWithDebug(canvas, liveFastCard(roi), options.fourColorDeck);
             this.cachedCardDebugs.set(roi.id, dbg);
             if (!dbg.hasCard) {
               this.cachedHeroCards[roi.cardIndex] = null;
@@ -408,7 +409,7 @@ export class ScreenTableReader {
               this.cachedHeroCards[roi.cardIndex] = dbg.detectedCard;
             }
           } else if (roi.category === 'board_card' && roi.cardIndex !== undefined) {
-            const dbg = await readCardRoiWithDebug(canvas, roi, options.fourColorDeck);
+            const dbg = await readCardRoiWithDebug(canvas, liveFastCard(roi), options.fourColorDeck);
             this.cachedCardDebugs.set(roi.id, dbg);
             if (!dbg.hasCard) {
               this.cachedBoardCards[roi.cardIndex] = null;
@@ -419,7 +420,7 @@ export class ScreenTableReader {
         }),
       ),
       potRoi && (actionBarChanged || options.forceFullScan)
-        ? readPokerStarsActionBar(canvas, potRoi, options.tableBounds)
+        ? readPokerStarsActionBar(canvas, liveFastCard(potRoi), options.tableBounds)
         : Promise.resolve({
             hasTurn: this.cachedActionBar.hasTurn,
             toCall: this.cachedActionBar.canCheck ? 0 : this.cachedActionBar.callAmount,
@@ -428,20 +429,20 @@ export class ScreenTableReader {
       Promise.all(
         runSlowBadges.map(async (badge) => ({
           seatIndex: badge.seatIndex,
-          act: await readSeatActionBadge(canvas, badge.zone),
+          act: await readSeatActionBadge(canvas, liveFastCard(badge.zone)),
         })),
       ),
-      runPotRead && potRoi ? readNumericRoi(canvas, potRoi, options.bigBlind) : Promise.resolve(null),
+      runPotRead && potRoi ? readNumericRoi(canvas, liveFastCard(potRoi), options.bigBlind) : Promise.resolve(null),
       Promise.all(
         runBetRois.map(async (roi) => ({
           seatIndex: roi.seatIndex,
-          val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, roi, options.bigBlind) : null,
+          val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, liveFastCard(roi), options.bigBlind) : null,
         })),
       ),
       Promise.all(
         orderedStacks.map(async (roi) => ({
           seatIndex: roi.seatIndex,
-          val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, roi, options.bigBlind) : null,
+          val: roi.seatIndex !== undefined ? await readNumericRoi(canvas, liveFastCard(roi), options.bigBlind) : null,
         })),
       ),
     ]);

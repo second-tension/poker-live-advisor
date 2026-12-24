@@ -12,7 +12,7 @@ import {
 import { HandStateMachine } from './engine/handStateMachine';
 import { DEFAULT_6MAX_ROIS } from './vision/roiPresets';
 import { autoAdaptRoisToFrame, detectActiveSeats, detectDealerSeatOnTable, detectTableBounds, TableBounds } from './vision/autoLayoutDetector';
-import { hasCardFace, warmupOcrWorkers } from './vision/localReader';
+import { hasCardFace } from './vision/localReader';
 import { ScreenTableReader } from './vision/screenReader';
 import { PokerTableView } from './components/PokerTableView';
 import { AdvicePanel } from './components/AdvicePanel';
@@ -94,7 +94,7 @@ export function App() {
   roisRef.current = rois;
   const handNumberRef = useRef(handNumber);
   handNumberRef.current = handNumber;
-  const pollIntervalMs = 80;
+  const pollIntervalMs = 45;
   const dealerSeatRef = useRef(dealerSeat);
   dealerSeatRef.current = dealerSeat;
   const dealerCandidateRef = useRef<{ seat: number | null; streak: number }>({ seat: null, streak: 0 });
@@ -144,11 +144,8 @@ export function App() {
     if (st.advice) setAdvice(st.advice);
   }, []);
 
-  // Pre-warm OCR workers silently on mount so Play starts with zero cold-start penalty
-  useEffect(() => {
-    const t = window.setTimeout(() => warmupOcrWorkers(), 400);
-    return () => window.clearTimeout(t);
-  }, []);
+  // Note: live mode uses zero-OCR template matching (<15ms); Tesseract workers only load lazily if user clicks "Calibra / Test".
+  // (No background WASM worker download/init stealing CPU during startup!)
 
   const saveRois = useCallback((next: RoiBox[]) => {
     setRois(next);
@@ -268,7 +265,6 @@ export function App() {
       }
       setHasStream(true);
       screenReaderRef.current.resetCache();
-      warmupOcrWorkers();
 
       stream.getVideoTracks()[0]?.addEventListener('ended', () => {
         stopRecording();
@@ -368,15 +364,21 @@ export function App() {
         }
       }
 
-      const heroJustDealtOnScreen = heroFaceVisibleNow && (latestScannedRef.current.heroLen ?? 0) === 0;
-      const heroNotYetRead = (latestScannedRef.current.heroLen ?? 0) < 2;
-      if (
-        forceFullScan ||
-        boundsShifted ||
-        heroJustDealtOnScreen ||
-        (heroFaceVisibleNow && heroNotYetRead && now - lastAutoAdaptAtRef.current > 700) ||
-        (heroFaceVisibleNow && now - lastAutoAdaptAtRef.current > 4500)
-      ) {
+    const heroJustDealtOnScreen = heroFaceVisibleNow && (latestScannedRef.current.heroLen ?? 0) === 0;
+    const heroNotYetRead = (latestScannedRef.current.heroLen ?? 0) < 2;
+    const adaptIntervalMs = heroNotYetRead ? 700 : 12000;
+    // IMPORTANT: when Hero cards JUST appeared (`heroJustDealtOnScreen`) and saved ROIs don't yet cover both cards cleanly, adapt IMMEDIATELY;
+    // ALSO if Hero cards are ALREADY visible on BOTH hero_1 & hero_2 and bounds haven't shifted, skip full-table `autoAdaptRoisToFrame` so cards read in <15ms!
+    const bothHeroFacesReady =
+      (h0RoiPre ? hasCardFace(canvas, h0RoiPre) : false) &&
+      (h1RoiPre ? hasCardFace(canvas, h1RoiPre) : false);
+    if (
+      forceFullScan ||
+      boundsShifted ||
+      (heroJustDealtOnScreen && !bothHeroFacesReady) ||
+      (heroFaceVisibleNow && heroNotYetRead && now - lastAutoAdaptAtRef.current > 700) ||
+      (heroFaceVisibleNow && now - lastAutoAdaptAtRef.current > adaptIntervalMs)
+    ) {
         const adapted = autoAdaptRoisToFrame(canvas, activeRois);
         activeBounds = adapted.bounds;
         detectedHeroCards = adapted.detectedHeroCards;
@@ -556,16 +558,18 @@ export function App() {
               ? 'BarraNera'
               : 'Attesa'
           : '-';
-        const cardDbg = scanResult.cardDebugs
-          .filter((d) => d.roiId.startsWith('hero'))
-          .map((d) => {
-            const r = activeRois.find((x) => x.id === d.roiId);
-            return `${d.roiId}: raw="${d.rawRankText}" (${d.confidence}%) -> ${d.detectedCard ? d.detectedCard.rank + d.detectedCard.suit : 'null'} [x=${r?.x.toFixed(3)},y=${r?.y.toFixed(3)},w=${r?.w.toFixed(3)},h=${r?.h.toFixed(3)}]`;
-          })
-          .join(' | ');
-        setLastDiagnosticSummary(
-          `Res=${w}x${h} | TableConf=${activeBounds.confidence.toFixed(2)} | HeroDet=${detectedHeroCards} | Bar=${barTxt} | ${cardDbg || 'no hero debug'}`,
-        );
+        if (forceFullScan || showOverlayBoxes) {
+          const cardDbg = scanResult.cardDebugs
+            .filter((d) => d.roiId.startsWith('hero'))
+            .map((d) => {
+              const r = activeRois.find((x) => x.id === d.roiId);
+              return `${d.roiId}: raw="${d.rawRankText}" (${d.confidence}%) -> ${d.detectedCard ? d.detectedCard.rank + d.detectedCard.suit : 'null'} [x=${r?.x.toFixed(3)},y=${r?.y.toFixed(3)},w=${r?.w.toFixed(3)},h=${r?.h.toFixed(3)}]`;
+            })
+            .join(' | ');
+          setLastDiagnosticSummary(
+            `Res=${w}x${h} | TableConf=${activeBounds.confidence.toFixed(2)} | HeroDet=${detectedHeroCards} | Bar=${barTxt} | ${cardDbg || 'no hero debug'}`,
+          );
+        }
         setStatusMessage(
           `Hero: ${heroTxt} | Board: ${boardTxt} | Pot: €${scanResult.snapshot.pot.toFixed(2)} | ${barTxt} (${scanResult.latencyMs}ms)`,
         );
@@ -588,7 +592,7 @@ export function App() {
         }
       }
     },
-    [saveRois, smallBlind, bigBlind, fourColorDeck, ingestSnapshot],
+    [showOverlayBoxes, saveRois, smallBlind, bigBlind, fourColorDeck, ingestSnapshot],
   );
 
   const runScreenScan = useCallback(
@@ -609,7 +613,6 @@ export function App() {
     async (file: File) => {
       stopRecording();
       screenReaderRef.current.resetCache();
-      warmupOcrWorkers();
       const url = URL.createObjectURL(file);
       if (file.type.startsWith('image/')) {
         const img = new Image();
@@ -657,12 +660,15 @@ export function App() {
 
     let cancelled = false;
     let timerId: number | null = null;
+    let inFlight = false;
 
     const loop = async () => {
-      if (cancelled) return;
+      if (cancelled || inFlight) return;
+      inFlight = true;
       try {
         await runScreenScan(false);
       } finally {
+        inFlight = false;
         if (!cancelled) {
           timerId = window.setTimeout(loop, pollIntervalMs);
         }
