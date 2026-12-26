@@ -7,7 +7,7 @@ export interface Card {
 }
 
 export type Street = 'preflop' | 'flop' | 'turn' | 'river';
-export type StrategyMode = 'standard' | 'speculative';
+export type StrategyMode = 'standard' | 'speculative' | 'speculative_fast';
 
 export type Position6Max = 'UTG' | 'MP' | 'CO' | 'BTN' | 'SB' | 'BB';
 

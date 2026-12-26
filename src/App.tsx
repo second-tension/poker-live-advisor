@@ -661,10 +661,22 @@ export function App() {
     let cancelled = false;
     let timerId: number | null = null;
     let inFlight = false;
+    let inFlightSince = 0;
 
     const loop = async () => {
-      if (cancelled || inFlight) return;
+      if (cancelled) return;
+      // Watchdog: if a previous scan is still marked in-flight but has been stuck for
+      // over 2s (e.g. a hung getImageData / await that never settled), force-release it
+      // so the loop can never permanently freeze during a long session.
+      if (inFlight) {
+        if (Date.now() - inFlightSince < 2000) {
+          if (!cancelled) timerId = window.setTimeout(loop, pollIntervalMs);
+          return;
+        }
+        inFlight = false;
+      }
       inFlight = true;
+      inFlightSince = Date.now();
       try {
         await runScreenScan(false);
       } finally {
@@ -693,13 +705,13 @@ export function App() {
     let reconnectTimer: number | null = null;
     let ws: WebSocket | null = null;
     let latestMsgData: string | null = null;
-    let rafPending = false;
+    let coalesceTimer: number | null = null;
 
     const wsHost = window.location.hostname || '127.0.0.1';
     const wsUrl = `ws://${wsHost}:8765`;
 
     const processLatestMessage = () => {
-      rafPending = false;
+      coalesceTimer = null;
       const raw = latestMsgData;
       latestMsgData = null;
       if (closed || !raw) return;
@@ -777,11 +789,15 @@ export function App() {
 
       ws.onmessage = (event) => {
         if (closed) return;
-        // Coalesce burst frames so slow mobile devices ALWAYS render only the newest frame without backlog!
+        // Coalesce burst frames so we only render the newest frame without backlog.
+        // Use setTimeout, NOT requestAnimationFrame: rAF is throttled/paused by the
+        // browser whenever the advisor window is unfocused or backgrounded (the normal
+        // case while the user is clicking in the PokerStars window). That made the
+        // advisor "fall asleep" during play and only wake up when re-focused. A timer
+        // keeps processing frames regardless of focus.
         latestMsgData = String(event.data);
-        if (!rafPending) {
-          rafPending = true;
-          window.requestAnimationFrame(processLatestMessage);
+        if (coalesceTimer === null) {
+          coalesceTimer = window.setTimeout(processLatestMessage, 16);
         }
       };
 
@@ -803,6 +819,7 @@ export function App() {
     return () => {
       closed = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (coalesceTimer !== null) window.clearTimeout(coalesceTimer);
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         ws.close();
       }
@@ -1025,6 +1042,18 @@ export function App() {
                 }`}
               >
                 Speculativa
+              </button>
+              <button
+                type="button"
+                onClick={() => handleStrategyChange('speculative_fast')}
+                title="Speculativa Fast: come la Speculativa ma iper-aggressiva, da reg professionista — steal costanti in posizione, barrel e bluff più frequenti."
+                className={`px-2.5 py-1 rounded-lg font-semibold transition cursor-pointer ${
+                  strategyMode === 'speculative_fast'
+                    ? 'bg-rose-500 text-slate-950 shadow'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Spec. Fast
               </button>
             </div>
 

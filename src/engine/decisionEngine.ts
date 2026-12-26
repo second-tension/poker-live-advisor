@@ -121,7 +121,11 @@ function isHeroInPosition(heroPos: Position6Max, activeOpponents: SeatState[]): 
 
 export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdvice {
   const { snapshot, street, actions, opponentStats, strategyMode = 'standard' } = ctx;
-  const isSpeculative = strategyMode === 'speculative';
+  // 'speculative_fast' is a hyper-aggressive superset of 'speculative': it keeps every
+  // speculative range/sizing rule (isSpeculative stays true) and layers extra, pro-style
+  // pressure on top via isFast (wider steals, bigger barrels, more thin value/bluffs).
+  const isFast = strategyMode === 'speculative_fast';
+  const isSpeculative = strategyMode === 'speculative' || isFast;
   const bb = Math.max(0.01, snapshot.bigBlind);
   const hero = getHeroSeat(snapshot.seats);
   const heroPos: Position6Max = hero?.position ?? 'BTN';
@@ -339,14 +343,24 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
           (heroPos === 'BTN' ||
             heroPos === 'SB' ||
             (heroPos === 'CO' && (isSpeculativeHand || (hasAceOrKingBlocker && loRank >= 6))) ||
-            ((heroPos === 'UTG' || heroPos === 'MP') && (isPocketPair || isSuitedConnector || (hiRank === 14 && isSuited) || (hiRank >= 13 && isSuited && loRank >= 9)))))
+            ((heroPos === 'UTG' || heroPos === 'MP') && (isPocketPair || isSuitedConnector || (hiRank === 14 && isSuited) || (hiRank >= 13 && isSuited && loRank >= 9))))) ||
+        // Fast: relentless late-position pressure — steal ANY two from BTN/SB and open
+        // very wide from CO (incl. trashy offsuit) to attack blinds like a sharp reg.
+        (isFast &&
+          ((heroPos === 'BTN' || heroPos === 'SB') ||
+            (heroPos === 'CO' && (!isTrashOffsuit || hasAceOrKingBlocker || hiRank >= 10))))
       ) {
         const openBB = heroPos === 'SB' ? 2.8 : handVariation < 40 ? 2.4 : 2.1;
         sizingAmount = Math.min(heroStack, roundSize(openBB * bb));
         action = 'RAISE';
-        sizingLabel = `${formatEur(sizingAmount)} (${isSpeculative ? 'Steal / Speculativa' : 'Open Naturale'})`;
+        const stealByFast = isFast && !naturalHumanOpen;
+        sizingLabel = `${formatEur(sizingAmount)} (${stealByFast ? 'Steal Fast' : isSpeculative ? 'Steal / Speculativa' : 'Open Naturale'})`;
         confidence = heroPos === 'BTN' || heroPos === 'SB' ? 'Alta' : 'Media';
-        reasoning.push(`Apertura naturale da ${heroPos} con ${combo} (${openBB}x) per mantenere un VPIP umano equilibrato ed evitare un gioco troppo chiuso/sospetto.`);
+        reasoning.push(
+          stealByFast
+            ? `Fast: pressione costante da ${heroPos} con ${combo} (${openBB}x) — rubo le blind ad alta frequenza sfruttando la posizione.`
+            : `Apertura naturale da ${heroPos} con ${combo} (${openBB}x) per mantenere un VPIP umano equilibrato ed evitare un gioco troppo chiuso/sospetto.`,
+        );
       } else {
         action = toCall === 0 ? 'CHECK' : 'FOLD';
         sizingLabel = action === 'CHECK' ? 'Check (BB)' : 'Fold';
@@ -603,6 +617,22 @@ export function generateOperationalAdvice(ctx: HandContextInput): OperationalAdv
         sizingLabel = `33% Pot (${formatEur(sizingAmount)}) C-Bet`;
         confidence = 'Media';
         reasoning.push(`Board asciutto (${boardTexture.summary}) heads-up con iniziativa: C-Bet piccola ad alta frequenza.`);
+      } else if (
+        isFast &&
+        activeOpponents.length === 1 &&
+        oppCheckedToHero &&
+        (hasWeakDraw || draws?.overcards === 2 || isDryLowOrAceHigh || inPosition)
+      ) {
+        // Fast: heads-up, Villain checked — attack the give-up. A sharp reg bets any
+        // reasonable equity/backdoor to deny equity and print folds, even on the river.
+        const betRatio = street === 'river' ? 0.5 : street === 'turn' ? 0.6 : 0.4;
+        sizingAmount = Math.min(heroStack, Math.max(bb, roundSize(potTotal * betRatio)));
+        action = 'BET';
+        sizingLabel = `${Math.round(betRatio * 100)}% Pot (${formatEur(sizingAmount)}) Fast Barrel`;
+        confidence = 'Media';
+        reasoning.push(
+          `Fast: l'avversario ha ceduto l'iniziativa (check) heads-up — barrel ad alta frequenza su ${boardTexture?.summary ?? street} per fold equity immediata (${equityPct}% equity + outs di backup).`,
+        );
       } else {
         action = 'CHECK';
         sizingLabel = 'Check';

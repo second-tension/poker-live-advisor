@@ -110,6 +110,47 @@ describe('HandStateMachine & Contextual Tracking', () => {
     expect(machine.getState().advice?.action).toBe('FOLD');
   });
 
+  it('speculative_fast steals a trashy BTN hand that standard would fold', () => {
+    const btnTrashUnopened = () => ({
+      timestamp: Date.now(),
+      handNumber: 3,
+      smallBlind: 0.01,
+      bigBlind: 0.02,
+      pot: 0.03,
+      // 72o: classic trash that standard folds on the button
+      heroCards: [parseCardString('7d')!, parseCardString('2c')!],
+      boardCards: [],
+      dealerSeat: 0,
+      seats: [
+        { seatIndex: 0, name: 'Hero', stack: 2.0, bet: 0.0, inHand: true, isHero: true, isDealer: true, isActiveTurn: true, hasActedThisStreet: false, position: 'BTN' as const },
+        { seatIndex: 1, name: 'Seat 2', stack: 2.0, bet: 0.01, inHand: true, isHero: false, isDealer: false, isActiveTurn: false, hasActedThisStreet: true, position: 'SB' as const },
+        { seatIndex: 2, name: 'Seat 3', stack: 2.0, bet: 0.02, inHand: true, isHero: false, isDealer: false, isActiveTurn: false, hasActedThisStreet: true, position: 'BB' as const },
+      ],
+      actionBar: {
+        hasTurn: true,
+        isBlack: false,
+        canFold: true,
+        canCheck: false,
+        callAmount: 0.02,
+        betAction: 'raise' as const,
+        betAmount: 0.06,
+        labels: ['Fold', 'Call 0.02', 'Raise to 0.06'],
+      },
+      source: 'screen' as const,
+    });
+
+    const standardMachine = new HandStateMachine();
+    standardMachine.setStrategyMode('standard');
+    const stdRes = standardMachine.processSnapshot(btnTrashUnopened());
+    expect(stdRes.advice.action).toBe('FOLD');
+
+    const fastMachine = new HandStateMachine();
+    fastMachine.setStrategyMode('speculative_fast');
+    expect(fastMachine.getStrategyMode()).toBe('speculative_fast');
+    const fastRes = fastMachine.processSnapshot(btnTrashUnopened());
+    expect(fastRes.advice.action).toBe('RAISE');
+  });
+
   it('executes pro-calibrated 40BB (€0.80) speculative plays: light 3-bet blocker vs CO open and semi-bluff flop raise with flush draw', () => {
     const machine = new HandStateMachine();
     machine.setStrategyMode('speculative');

@@ -101,12 +101,19 @@ export const StrategyBreakdownPanel: React.FC<StrategyBreakdownPanelProps> = ({
           </h2>
           <span
             className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
-              strategyMode === 'speculative'
-                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+              strategyMode === 'speculative_fast'
+                ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                : strategyMode === 'speculative'
+                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                  : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
             }`}
           >
-            Modalità {strategyMode === 'speculative' ? 'Speculativa' : 'Standard'}
+            Modalità{' '}
+            {strategyMode === 'speculative_fast'
+              ? 'Speculativa Fast'
+              : strategyMode === 'speculative'
+                ? 'Speculativa'
+                : 'Standard'}
           </span>
           <span className="text-[11px] font-semibold uppercase px-2 py-0.5 rounded-full bg-slate-800 text-slate-300">
             {street} • {advice.potType}
