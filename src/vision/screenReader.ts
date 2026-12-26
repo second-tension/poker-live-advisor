@@ -415,6 +415,15 @@ export class ScreenTableReader {
 
     const stackRois = seatRois.filter((r) => r.category === 'seat_stack');
     const unreadStacks = stackRois.filter((r) => r.seatIndex !== undefined && this.cachedStacks[r.seatIndex] === null);
+    // Hero's own stack rarely changes pixel-wise between frames, so it is almost never
+    // in `seatRois` (the diff-changed set) and gets starved — leaving `cachedStacks[0]`
+    // null and the UI showing the fabricated `bigBlind*100` default (the "always €2.00"
+    // bug). Always queue an unread Hero stack from the full ROI list so it is read at
+    // least once per hand (cheap zero-OCR in live mode).
+    const heroStackUnread =
+      this.cachedStacks[0] === null
+        ? rois.find((r) => r.category === 'seat_stack' && r.seatIndex === 0) ?? null
+        : null;
     // Note: on fast screens/streams, when `hero_1`/`hero_2` are actively being read (`heroMissingAndVisible`),
     // skip slow Pot/Bet/Stack/Badge Tesseract work on THAT single frame so Hero cards finish immediately!
     // IMPORTANT: On `board_card`, NEVER skip `board` cards if `board_1`..`board_3` are visible!
@@ -426,13 +435,18 @@ export class ScreenTableReader {
     const heroRoisToRead = cardRois.filter((r) => r.category === 'hero_card');
     const heroMissingAndVisible = heroRoisToRead.length > 0;
     const urgentCardsOrTurn = heroMissingAndVisible || boardRoisToRead.length > 0 || actionBarChanged;
-    const orderedStacks = urgentCardsOrTurn
+    const baseOrderedStacks = urgentCardsOrTurn
       ? []
       : options.forceFullScan
         ? stackRois.slice(0, 1)
         : unreadStacks.length > 0
           ? unreadStacks.slice(0, 1)
           : [];
+    // Ensure an unread Hero stack is always attempted (prevents the fabricated default).
+    const orderedStacks =
+      heroStackUnread && !baseOrderedStacks.some((r) => r.seatIndex === 0)
+        ? [heroStackUnread, ...baseOrderedStacks]
+        : baseOrderedStacks;
     const runPotRead = Boolean(potRoi) && potShouldRead && (!heroMissingAndVisible || Boolean(options.forceFullScan));
     const runSlowBadges = (heroMissingAndVisible || boardRoisToRead.length > 0) && !options.forceFullScan ? [] : changedActionBadges.slice(0, 1);
     const betRoiMap = new Map<string, RoiBox>();
@@ -795,6 +809,29 @@ export class ScreenTableReader {
       for (const s of seats) {
         if (!s.isHero && s.bet > capBet) {
           s.bet = 0;
+        }
+      }
+    }
+
+    // Universal physical sanity pass (runs EVERY frame, independent of the action bar):
+    // a wager can never exceed the largest stack anyone could have put in play. At a
+    // capped-buy-in table (e.g. 100bb) the biggest real stack bounds every legal bet, so
+    // an opponent "Bet €8.00" while the whole table holds ~€2 stacks is a mis-read
+    // (dropped decimal / chip-glyph noise) and must not poison pot odds or pot-type.
+    // The ceiling is the largest OTHER stack on the table (a seat's own pre-bet chips
+    // are stack+bet, which is circular when the bet itself is the mis-read, so we can't
+    // trust it). With a 100bb buy-in cap the biggest real stack bounds every legal wager.
+    const observedStacks = this.cachedStacks.filter((s): s is number => s !== null && s > 0);
+    const maxPlausibleStack = observedStacks.length > 0 ? Math.max(...observedStacks) : defaultStack;
+    const tableBetCeiling = Math.max(maxPlausibleStack * 1.25, options.bigBlind * 30);
+    for (const s of seats) {
+      if (s.isHero) continue;
+      if (s.bet > tableBetCeiling + 0.01) {
+        // Drop the impossible bet rather than guess: an unread/0 bet is safer than a phantom raise.
+        s.bet = 0;
+        if (s.lastAction === 'bet' || s.lastAction === 'raise') {
+          s.lastAction = undefined;
+          s.hasActedThisStreet = false;
         }
       }
     }
