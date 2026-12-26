@@ -648,6 +648,15 @@ export function matchNumericBandFast(
   }
 
   if (digitCount === 0) return null;
+  // PokerStars currency is always printed with 2 decimals for sub-unit amounts
+  // (€0.10, €0.02, €0.17). When the tiny decimal dot fails to segment, we get a
+  // dotless integer with a LEADING ZERO ("010", "017", "002"): that is never a real
+  // integer amount, it is cents with a dropped dot. Reconstruct 0.XX so a €0.10 pot
+  // is never read as €10 (which otherwise cascades into a 100x pot, bogus pot-odds,
+  // phantom 4-bet classification and false "high confidence").
+  if (/^0\d{1,2}$/.test(out)) {
+    out = `0.${out.slice(1).padStart(2, '0')}`;
+  }
   if (!/^\d+(?:\.\d{1,2})?$/.test(out)) return null;
   const val = parseFloat(out);
   if (!Number.isFinite(val)) return null;

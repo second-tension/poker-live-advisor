@@ -51,6 +51,9 @@ export class ScreenTableReader {
     null,
     null,
   ];
+  // Pot anti-spike: a sudden large jump (e.g. a dropped decimal turning €0.10 into
+  // €10) must be confirmed on a second frame before it replaces a stable pot.
+  private potPending: { value: number; count: number } | null = null;
   private cachedActionBar: HeroActionBarState = {
     hasTurn: false,
     isBlack: true,
@@ -76,6 +79,7 @@ export class ScreenTableReader {
     this.betNullStreak = [0, 0, 0, 0, 0, 0];
     this.heroPending = [null, null];
     this.boardPending = [null, null, null, null, null];
+    this.potPending = null;
     this.cachedActionBar = {
       hasTurn: false,
       isBlack: true,
@@ -589,7 +593,26 @@ export class ScreenTableReader {
         }
       }
     }
-    if (potReadVal !== null && !boardJustCleared) this.cachedPot = potReadVal;
+    if (potReadVal !== null && !boardJustCleared) {
+      // Anti-spike: a >4x jump above a small stable pot (classic dropped-decimal
+      // artifact, e.g. €0.17 -> €3 or €0.10 -> €10) is only trusted once a second
+      // frame confirms the same value. A forced full scan always commits.
+      const prevPot = this.cachedPot;
+      const suspiciousJump =
+        prevPot !== null &&
+        prevPot > 0 &&
+        potReadVal > Math.max(prevPot * 4, options.bigBlind * 12) &&
+        !options.forceFullScan;
+      if (!suspiciousJump) {
+        this.cachedPot = potReadVal;
+        this.potPending = null;
+      } else if (this.potPending && Math.abs(this.potPending.value - potReadVal) <= 0.005) {
+        this.cachedPot = potReadVal;
+        this.potPending = null;
+      } else {
+        this.potPending = { value: potReadVal, count: 1 };
+      }
+    }
 
     for (const r of betResults) {
       if (r.seatIndex !== undefined) {
