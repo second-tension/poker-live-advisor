@@ -113,6 +113,35 @@ describe('Local Vision Reader Helpers', () => {
       }
     }
     expect(classifyPipShape(club, W, { x0: 0, y0: 0, x1: 19, y1: 19 }, 'black')).toBe('c');
+
+    // Club with a real left/right lobe GAP across the mid band (the structure the
+    // run-count discriminator keys on): top lobe + stem, and two separated side
+    // lobes at y≈32%..55% with an empty center column between them.
+    const clubGap = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      if (y <= 5) {
+        for (let x = 8; x <= 12; x++) clubGap[y * W + x] = 1; // top lobe
+      } else if (y >= 7 && y <= 11) {
+        for (let x = 1; x <= 6; x++) clubGap[y * W + x] = 1; // left lobe
+        for (let x = 13; x <= 18; x++) clubGap[y * W + x] = 1; // right lobe (gap in center)
+        for (let x = 9; x <= 10; x++) clubGap[y * W + x] = 1; // thin stem joining lobes
+      } else if (y >= 12) {
+        for (let x = 9; x <= 10; x++) clubGap[y * W + x] = 1; // stem
+      }
+    }
+    expect(classifyPipShape(clubGap, W, { x0: 0, y0: 0, x1: 19, y1: 19 }, 'black')).toBe('c');
+
+    // Spade with a solid mid body (no lobe gap): must NOT be misread as club.
+    const spadeSolid = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      let halfW: number;
+      if (y < 13) halfW = Math.max(1, Math.round((y / 13) * 9)); // widening teardrop, solid
+      else halfW = Math.max(1, Math.round(9 - (y - 13) * 1.2)); // taper to stem
+      for (let x = 10 - halfW; x <= 10 + halfW; x++) {
+        if (x >= 0 && x < W) spadeSolid[y * W + x] = 1;
+      }
+    }
+    expect(classifyPipShape(spadeSolid, W, { x0: 0, y0: 0, x1: 19, y1: 19 }, 'black')).toBe('s');
   });
 
   it('auto-adapts ROIs gracefully even on uniform or synthetic canvas without throwing', () => {

@@ -547,16 +547,46 @@ export function classifyPipShape(
   const hasClubWaist = upperLobe >= 0.34 && upperPinch < upperLobe * 0.92 && lowBellyWidth > upperPinch * 1.15;
   const isBluntTop = topTipWidth >= 0.28 || (upperLobe >= 0.48 && topSlope < 0.20);
 
+  // Decisive ♠ vs ♣ discriminator: a Club has THREE round lobes, so a horizontal
+  // scan through its lower-middle band crosses the LEFT and RIGHT lobes with an
+  // EMPTY GAP between them (two separate ink runs on many rows). A Spade is a single
+  // solid body there (one run). This is far more resolution-robust than width ratios
+  // alone and fixes the recurring ♠→♣ confusion on condensed PokerStars pips.
+  const countRowRuns = (ry: number): number => {
+    let runs = 0;
+    let prevOn = false;
+    for (let rx = 0; rx < bw; rx++) {
+      const on = mask[(box.y0 + ry) * maskWidth + (box.x0 + rx)] === 1;
+      if (on && !prevOn) runs++;
+      prevOn = on;
+    }
+    return runs;
+  };
+  let twoRunRows = 0;
+  let scannedRows = 0;
+  const lobeY0 = Math.floor(bh * 0.32);
+  const lobeY1 = Math.floor(bh * 0.55);
+  for (let ry = lobeY0; ry <= lobeY1; ry++) {
+    scannedRows++;
+    if (countRowRuns(ry) >= 2) twoRunRows++;
+  }
+  const twoLobeRatio = scannedRows > 0 ? twoRunRows / scannedRows : 0;
+  // Clubs show a clear split across most of this band; spades essentially never do.
+  const hasClubLobeGap = twoLobeRatio >= 0.45;
+  const isSolidMidBody = twoLobeRatio <= 0.15;
+
   const spadeScore =
     (topTipWidth < 0.24 ? 2.4 : 0) +
     (topSlope >= 0.20 && !hasClubWaist ? 1.6 : 0) +
     (maxRowY >= 0.45 && maxRowY <= 0.70 && !isBluntTop ? 1.2 : 0) +
-    (!hasClubWaist && !isBluntTop ? 1.5 : 0);
+    (!hasClubWaist && !isBluntTop ? 1.5 : 0) +
+    (isSolidMidBody ? 2.6 : 0);
   const clubScore =
     (hasClubWaist ? 3.2 : 0) +
     (isBluntTop ? 2.2 : 0) +
     (topWidth >= 0.40 ? 1.2 : 0) +
-    (lowBellyWidth >= 0.80 && upperPinch < lowBellyWidth * 0.78 ? 1.5 : 0);
+    (lowBellyWidth >= 0.80 && upperPinch < lowBellyWidth * 0.78 ? 1.5 : 0) +
+    (hasClubLobeGap ? 3.0 : 0);
 
   return clubScore > spadeScore ? 'c' : 's';
 }
@@ -2908,6 +2938,15 @@ export async function readCardRoiWithDebug(
       if (urFill >= 0.68 && midCenterFill <= 0.26) {
         return 'Q';
       }
+      return '8';
+    }
+    // Q -> 8 recovery: the fast template matcher often scores 'Q' highest for an
+    // actual '8' (both are tall closed glyphs). The decisive, resolution-robust
+    // difference is the CENTER WAIST: '8' has a solid horizontal ink crossbar where
+    // its two loops meet (high midCenterFill), while 'Q' is hollow through the middle
+    // (low midCenterFill, its only lower-mass is the bottom-right tail). So a 'Q'
+    // candidate whose center is clearly filled is really an '8'.
+    if (cand === 'Q' && midCenterFill >= 0.42) {
       return '8';
     }
     if (cand === '6' && urFill >= 0.68) {
