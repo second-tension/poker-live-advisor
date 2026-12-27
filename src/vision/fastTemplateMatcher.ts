@@ -446,6 +446,33 @@ export function matchActionWordFallback(
   return bestScore >= 0.42 ? bestKey : null;
 }
 
+/**
+ * PokerStars shows fractional amounts with 2 decimals ("0.02", "1.86", "6.70") and
+ * whole amounts as a bare integer ("2" == €2.00). The tiny decimal dot (and sometimes
+ * the leading "0") is the first thing lost on low-res/compressed captures, producing a
+ * DOTLESS integer that is then read 100x too large:
+ *   €0.10 -> "10", €0.11 -> "11", €6.70 -> "670", €88.00 -> "8800", €1.86 -> "186".
+ *
+ * Only the UNAMBIGUOUS dropped-dot shapes are repaired here, because a bare "2"/"5"
+ * is a legitimate whole-euro amount and must NOT become "0.02":
+ *   - leading zero ("010","017","002") -> always sub-euro cents with a lost dot;
+ *   - length >= 3 ("670","8800","186","209","100") -> impossible as a whole-euro amount
+ *     on a micro table, so it is a fractional value with a lost dot.
+ * The remaining ambiguous 1-2 digit case (e.g. "10" vs a real €10, "2" vs €0.02) is
+ * resolved with field + table-scale context in screenReader, not here.
+ * Strings already containing a dot are returned unchanged.
+ */
+export function reconstructDroppedDecimal(out: string): string {
+  if (out.includes('.') || out.length === 0 || !/^\d+$/.test(out)) return out;
+  const isLeadingZero = /^0\d+$/.test(out);
+  if (!isLeadingZero && out.length < 3) return out;
+  const cents = parseInt(out, 10);
+  if (!Number.isFinite(cents)) return out;
+  const whole = Math.floor(cents / 100);
+  const frac = (cents % 100).toString().padStart(2, '0');
+  return `${whole}.${frac}`;
+}
+
 export function matchNumericBandFast(
   mask: Uint8Array,
   maskWidth: number,
@@ -648,15 +675,7 @@ export function matchNumericBandFast(
   }
 
   if (digitCount === 0) return null;
-  // PokerStars currency is always printed with 2 decimals for sub-unit amounts
-  // (€0.10, €0.02, €0.17). When the tiny decimal dot fails to segment, we get a
-  // dotless integer with a LEADING ZERO ("010", "017", "002"): that is never a real
-  // integer amount, it is cents with a dropped dot. Reconstruct 0.XX so a €0.10 pot
-  // is never read as €10 (which otherwise cascades into a 100x pot, bogus pot-odds,
-  // phantom 4-bet classification and false "high confidence").
-  if (/^0\d{1,2}$/.test(out)) {
-    out = `0.${out.slice(1).padStart(2, '0')}`;
-  }
+  out = reconstructDroppedDecimal(out);
   if (!/^\d+(?:\.\d{1,2})?$/.test(out)) return null;
   const val = parseFloat(out);
   if (!Number.isFinite(val)) return null;

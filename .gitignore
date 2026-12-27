@@ -5,3 +5,6 @@ dist/
 .env.*
 *.tsbuildinfo
 .DS_Store
+
+# Local reference screenshots (user table captures, not source)
+.refshots/

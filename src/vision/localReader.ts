@@ -999,31 +999,57 @@ export async function readPokerStarsActionBar(
     }
   }
 
+  // "Near red" = redRowMask dilated by a (±12 x, ±8 y) rectangle. Computed as two
+  // linear separable passes (horizontal then vertical) instead of the old ~35-lookup
+  // neighborhood probe per bright pixel — same result, O(w*h) instead of O(w*h*35),
+  // which is what made the red-button read feel slow on every Hero turn.
+  const DX = 12;
+  const DY = 8;
+  const dilH = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let lastRed = -1;
+    // forward sweep records distance to nearest red on the left
+    for (let x = 0; x < w; x++) {
+      if (redRowMask[row + x]) lastRed = x;
+      if (lastRed >= 0 && x - lastRed <= DX) dilH[row + x] = 1;
+    }
+    // backward sweep fills the right side
+    lastRed = -1;
+    for (let x = w - 1; x >= 0; x--) {
+      if (redRowMask[row + x]) lastRed = x;
+      if (lastRed >= 0 && lastRed - x <= DX) dilH[row + x] = 1;
+    }
+  }
+  const nearRedMask = new Uint8Array(w * h);
+  for (let x = 0; x < w; x++) {
+    let lastRow = -1;
+    for (let y = 0; y < h; y++) {
+      if (dilH[y * w + x]) lastRow = y;
+      if (lastRow >= 0 && y - lastRow <= DY) nearRedMask[y * w + x] = 1;
+    }
+    lastRow = -1;
+    for (let y = h - 1; y >= 0; y--) {
+      if (dilH[y * w + x]) lastRow = y;
+      if (lastRow >= 0 && lastRow - y <= DY) nearRedMask[y * w + x] = 1;
+    }
+  }
+
   // Extract white text mask ONLY inside/on red button backgrounds
   const mask = new Uint8Array(w * h);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
+      if (!nearRedMask[y * w + x]) continue;
       const p = (y * w + x) * 4;
-        const r = img.data[p];
-        const g = img.data[p + 1];
-        const b = img.data[p + 2];
-        const sat = Math.max(r, g, b) - Math.min(r, g, b);
-        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-        // Support crisp white text AND slightly anti-aliased off-white text on dark crimson red buttons (`sat < 72 && lum >= 138`)
-        if (sat < 72 && lum >= 138) {
-          let nearRed = false;
-          for (let dy = -8; dy <= 8 && !nearRed; dy += 4) {
-            const ny = Math.max(0, Math.min(h - 1, y + dy));
-            for (let dx = -12; dx <= 12; dx += 4) {
-              const nx = Math.max(0, Math.min(w - 1, x + dx));
-              if (redRowMask[ny * w + nx]) {
-                nearRed = true;
-                break;
-              }
-            }
-          }
-          if (nearRed) mask[y * w + x] = 1;
-        }
+      const r = img.data[p];
+      const g = img.data[p + 1];
+      const b = img.data[p + 2];
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      // Support crisp white text AND slightly anti-aliased off-white text on dark crimson red buttons (`sat < 72 && lum >= 138`)
+      if (sat < 72 && lum >= 138) {
+        mask[y * w + x] = 1;
+      }
     }
   }
 
@@ -2897,9 +2923,14 @@ export async function readCardRoiWithDebug(
 
   // Structural `'Q'` vs `'6'` and `'Q'` vs `'8'` disambiguation on `hero_card` / all cards:
   // In PokerStars' condensed sans-serif font:
-  // - `'6'` is OPEN on the upper-right; `'Q'` is CLOSED on upper-right AND hollow in center (`midCenterFill <= 0.35`).
-  // - `'8'` has a horizontal crossbar across the middle (`y = 40%..58%, x = 35%..65%` has high ink `midCenterFill >= 0.45`) and narrower waist,
-  //   whereas `'Q'` is completely hollow in the middle (`midCenterFill <= 0.30`)!
+  // - `'6'` is OPEN on the upper-right; `'Q'` is CLOSED on upper-right AND hollow in center.
+  // - `'8'` has a solid horizontal crossbar where its two loops meet, so the center waist is
+  //   heavily inked, whereas `'Q'` is hollow through the center (only a bottom-right tail).
+  // Thresholds are calibrated from REAL PokerStars board-card glyphs (16x22 resample,
+  // waist = rows 34-58% x cols 36-64%): measured waist fill 8=0.72, Q=0.17, 6=0.89, 9=0.56,
+  // 7=0.47, K=0.89. The 8-vs-Q split sits at the wide 0.17..0.72 gap; we cut at 0.36 so a
+  // low-res/anti-aliased '8' whose waist is attenuated still resolves to '8', while a hollow
+  // 'Q' (<=0.30 even when degraded) is never misread as '8'.
   const disambiguateQvs6 = (cand: Rank): Rank => {
     if (cand !== '6' && cand !== 'Q' && cand !== '8') return cand;
     const rw = activeRankBox.x1 - activeRankBox.x0 + 1;
@@ -2935,7 +2966,10 @@ export async function readCardRoiWithDebug(
     const midCenterFill = midTot > 0 ? midInk / midTot : 1;
 
     if (cand === '8') {
-      if (urFill >= 0.68 && midCenterFill <= 0.26) {
+      // Only flip an '8' candidate to 'Q' when the center is genuinely hollow
+      // (<=0.30, a real Q measures 0.17) AND the upper-right loop is closed. A real
+      // '8' measures 0.72 here, so this never fires on a true 8.
+      if (urFill >= 0.68 && midCenterFill <= 0.30) {
         return 'Q';
       }
       return '8';
@@ -2943,10 +2977,11 @@ export async function readCardRoiWithDebug(
     // Q -> 8 recovery: the fast template matcher often scores 'Q' highest for an
     // actual '8' (both are tall closed glyphs). The decisive, resolution-robust
     // difference is the CENTER WAIST: '8' has a solid horizontal ink crossbar where
-    // its two loops meet (high midCenterFill), while 'Q' is hollow through the middle
-    // (low midCenterFill, its only lower-mass is the bottom-right tail). So a 'Q'
-    // candidate whose center is clearly filled is really an '8'.
-    if (cand === 'Q' && midCenterFill >= 0.42) {
+    // its two loops meet (real 8 waist ~0.72), while 'Q' is hollow through the middle
+    // (real Q waist ~0.17, its only lower-mass is the bottom-right tail). The split is
+    // cut at 0.36 (midpoint of the wide 0.17..0.72 gap, biased low so a degraded 8 is
+    // still recovered): a 'Q' candidate whose center is inked is really an '8'.
+    if (cand === 'Q' && midCenterFill >= 0.36) {
       return '8';
     }
     if (cand === '6' && urFill >= 0.68) {

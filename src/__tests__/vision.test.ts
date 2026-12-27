@@ -6,6 +6,7 @@ import {
   normalizeRankText,
   parseNumericText,
 } from '../vision/localReader';
+import { reconstructDroppedDecimal } from '../vision/fastTemplateMatcher';
 import { autoAdaptRoisToFrame, detectTableBounds } from '../vision/autoLayoutDetector';
 import { DEFAULT_6MAX_ROIS } from '../vision/roiPresets';
 import { generateOperationalAdvice } from '../engine/decisionEngine';
@@ -357,5 +358,40 @@ describe('Local Vision Reader Helpers', () => {
     });
     expect(raiseBarNoFreeCheck.action).not.toBe('CHECK');
     expect(raiseBarNoFreeCheck.potOddsPct).toBeGreaterThan(0);
+  });
+});
+
+describe('Dropped-decimal reconstruction (€X.XX 2-decimal domain)', () => {
+  it('repairs leading-zero sub-euro amounts (dot lost)', () => {
+    // €0.02, €0.03, €0.10, €0.75, €0.35 -> matcher yields "002"/"03"/"010"/"075"/"035"
+    expect(reconstructDroppedDecimal('002')).toBe('0.02');
+    expect(reconstructDroppedDecimal('03')).toBe('0.03');
+    expect(reconstructDroppedDecimal('010')).toBe('0.10');
+    expect(reconstructDroppedDecimal('075')).toBe('0.75');
+    expect(reconstructDroppedDecimal('035')).toBe('0.35');
+  });
+
+  it('repairs 3+ digit amounts that cannot be whole euros at micro stakes', () => {
+    // Real screenshot values: €6.70 -> "670", €1.86 -> "186", €2.09 -> "209", €88.00 -> "8800"
+    expect(reconstructDroppedDecimal('670')).toBe('6.70');
+    expect(reconstructDroppedDecimal('186')).toBe('1.86');
+    expect(reconstructDroppedDecimal('209')).toBe('2.09');
+    expect(reconstructDroppedDecimal('8800')).toBe('88.00');
+    expect(reconstructDroppedDecimal('100')).toBe('1.00');
+  });
+
+  it('leaves legitimate bare whole-euro integers untouched (€2 renders as "2")', () => {
+    // PokerStars shows round amounts with NO decimals ("€2"), so a bare 1-2 digit
+    // integer must NOT be turned into cents here (that is resolved with table context).
+    expect(reconstructDroppedDecimal('2')).toBe('2');
+    expect(reconstructDroppedDecimal('5')).toBe('5');
+    expect(reconstructDroppedDecimal('10')).toBe('10');
+    expect(reconstructDroppedDecimal('88')).toBe('88');
+  });
+
+  it('leaves already-dotted amounts unchanged', () => {
+    expect(reconstructDroppedDecimal('0.02')).toBe('0.02');
+    expect(reconstructDroppedDecimal('1.86')).toBe('1.86');
+    expect(reconstructDroppedDecimal('88.00')).toBe('88.00');
   });
 });

@@ -180,7 +180,11 @@ export function App() {
         pendingCount: 0,
       };
       setAdvice(result.advice);
-    } else if (isHeroTurnNow && prevHold.publishedAction === 'WAIT') {
+    } else if (isHeroTurnNow) {
+      // It is physically Hero's turn: the clock is running and a stale/held recommendation
+      // can cost real money, which is far worse than a rare one-frame flicker. Publish the
+      // current best decision IMMEDIATELY for every transition (not only from WAIT). The
+      // 2-frame debounce below is only for the not-my-turn pre-computation display.
       stableAdviceHoldRef.current = {
         sig: cardsSig,
         publishedAction: nextAction,
@@ -189,7 +193,7 @@ export function App() {
       };
       setAdvice(result.advice);
     } else {
-      // Same Hero+Board cards: require 2 consecutive scans with the SAME new action before flipping advice color/action
+      // Not Hero's turn (pre-computed preview): require 2 consecutive scans with the SAME new action before flipping advice color/action
       // so a single noisy frame (e.g. CALL -> FOLD -> CALL) never flashes!
       const samePending = prevHold.pendingAction === nextAction;
       const nextCount = samePending ? prevHold.pendingCount + 1 : 1;
