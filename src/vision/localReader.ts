@@ -793,6 +793,10 @@ export function isolateRightmostNumericWord(
       words.push({ ...r });
     }
   }
+  if ((globalThis as { __NUM_DEBUG__?: boolean }).__NUM_DEBUG__) {
+    // eslint-disable-next-line no-console
+    console.log(`        [ISOWORD cat th=${th} maxGap=${maxGap} rawRanges=${wordRanges.map((r) => `${r.x0}-${r.x1}`).join(' ')} merged=${words.map((w) => `${w.x0}-${w.x1}(w${w.x1 - w.x0 + 1})`).join(' ')}]`);
+  }
   const meaningfulWords = words.filter((w) => w.x1 - w.x0 + 1 >= Math.max(6, Math.round(th * 0.35)));
   if (meaningfulWords.length >= 1) {
     // On PokerStars `seat_bet` (e.g. `€0.04 [chip]`), pick the WIDEST meaningful word (`€0.04` / `€0.20`) and ALWAYS
@@ -1108,11 +1112,23 @@ export async function readPokerStarsActionBar(
     }
   }
   const maxBtnH = buttonBoxes.reduce((m, b) => Math.max(m, b.y1 - b.y0 + 1), 0);
+  // The main action buttons (Fold / Check-Call / Bet-Raise) share the SAME bottom edge
+  // at the very bottom of the action-bar zone. The "Min / 1/2 / Pot / Max" bet-sizing
+  // shortcut pills float HIGHER (their bottom edge is well above the main row). Use that
+  // bottom-alignment as the primary discriminator so the pills never leak in as buttons.
+  const maxBtnY1 = buttonBoxes.reduce((m, b) => Math.max(m, b.y1), 0);
+  const bottomBand = Math.max(10, Math.round(maxBtnH * 0.2));
   const filteredButtonBoxes = buttonBoxes.filter((bb) => {
     const bh = bb.y1 - bb.y0 + 1;
     const bw = bb.x1 - bb.x0 + 1;
+    const isBottomAligned = bb.y1 >= maxBtnY1 - bottomBand;
     const isShortShortcutPill = maxBtnH >= 24 && bh < maxBtnH * 0.62 && bb.y1 < h * 0.58;
-    return !isShortShortcutPill && bw >= Math.max(20, Math.floor(w * 0.055)) && bh >= Math.max(16, Math.floor(maxBtnH * 0.55));
+    return (
+      isBottomAligned &&
+      !isShortShortcutPill &&
+      bw >= Math.max(20, Math.floor(w * 0.055)) &&
+      bh >= Math.max(16, Math.floor(maxBtnH * 0.55))
+    );
   });
 
   const state: HeroActionBarState = {
@@ -1541,6 +1557,18 @@ export async function readNumericRoi(
     // Fast <1ms zero-OCR path: run Tesseract ONLY if fastNum is null or low confidence,
     // AND skip slow Tesseract fallback on seat_bet during live play unless fastNum >= 50 failed completely!
     const fastNum = matchNumericBandFast(cleanMask, nw, { x0: 0, y0: 0, x1: nw - 1, y1: nh - 1 });
+    if ((globalThis as { __NUM_DEBUG__?: boolean }).__NUM_DEBUG__) {
+      const ctx2 = (globalThis as { __QVS_FILE__?: string }).__QVS_FILE__ ?? '';
+      // eslint-disable-next-line no-console
+      console.log(`      [NUM ${ctx2} ${roi.id}/${roi.category}] fgRatio=${fgRatio.toFixed(3)} bands=${bands.length} valid=${validBands.length} band=[${numericBand.x0}-${numericBand.x1}] nw=${nw} nh=${nh} fast=${fastNum ? `"${fastNum.raw}"/${fastNum.value}/c${fastNum.confidence}` : 'null'}`);
+      let ascii = '';
+      for (let y = 0; y < nh; y++) {
+        for (let x = 0; x < nw; x++) ascii += cleanMask[y * nw + x] ? '#' : '.';
+        ascii += '\n';
+      }
+      // eslint-disable-next-line no-console
+      console.log(ascii);
+    }
     const isCleanCurrencyFormat = fastNum ? /^\d+\.\d{2}$/.test(fastNum.raw) : false;
     const isSingleDigitOrNoDecimal = fastNum ? !fastNum.raw.includes('.') : false;
     if (
@@ -2965,23 +2993,89 @@ export async function readCardRoiWithDebug(
     }
     const midCenterFill = midTot > 0 ? midInk / midTot : 1;
 
-    if (cand === '8') {
-      // Only flip an '8' candidate to 'Q' when the center is genuinely hollow
-      // (<=0.30, a real Q measures 0.17) AND the upper-right loop is closed. A real
-      // '8' measures 0.72 here, so this never fires on a true 8.
-      if (urFill >= 0.68 && midCenterFill <= 0.30) {
-        return 'Q';
+    // Enclosed-hole geometry — the decisive, resolution-robust separator between
+    // '8', '6' and 'Q'. Flood-fill the glyph-box background inward from the border;
+    // any background pixel not reached lies inside an enclosed counter (hole).
+    //   8 -> two stacked holes (waist pinch), reaching BOTH the top and the bottom.
+    //   6 -> one hole in the LOWER half only (upper loop is open on the right).
+    //   Q -> one hole in the UPPER/middle, with a SOLID bottom-right tail (hole does
+    //        NOT reach the bottom), and no waist pinch.
+    // Measured on REAL PokerStars glyphs via scripts/replayScreenshots.mts:
+    //   8: waistRatio 0.14-0.33, holeTop ~6%, holeBot ~92%
+    //   6: waistRatio ~0.25,     holeTop ~39%, holeBot ~93%
+    //   Q: waistRatio 0.60,      holeTop ~18%, holeBot ~75%
+    const holeGeom = (() => {
+      const bw = rw;
+      const bh = rh;
+      const bg = new Uint8Array(bw * bh);
+      for (let yy = 0; yy < bh; yy++)
+        for (let xx = 0; xx < bw; xx++)
+          bg[yy * bw + xx] = mask[(activeRankBox.y0 + yy) * width + (activeRankBox.x0 + xx)] ? 0 : 1;
+      const seen = new Uint8Array(bw * bh);
+      const stack: number[] = [];
+      for (let xx = 0; xx < bw; xx++) stack.push(xx, (bh - 1) * bw + xx);
+      for (let yy = 0; yy < bh; yy++) stack.push(yy * bw, yy * bw + (bw - 1));
+      while (stack.length) {
+        const idx = stack.pop()!;
+        if (idx < 0 || idx >= bw * bh || seen[idx] || !bg[idx]) continue;
+        seen[idx] = 1;
+        const yy = Math.floor(idx / bw);
+        const xx = idx - yy * bw;
+        if (xx > 0) stack.push(idx - 1);
+        if (xx < bw - 1) stack.push(idx + 1);
+        if (yy > 0) stack.push(idx - bw);
+        if (yy < bh - 1) stack.push(idx + bw);
       }
-      return '8';
+      const rowHoleW: number[] = [];
+      let holePx = 0;
+      for (let yy = 0; yy < bh; yy++) {
+        let wct = 0;
+        for (let xx = 0; xx < bw; xx++) {
+          if (bg[yy * bw + xx] && !seen[yy * bw + xx]) {
+            wct++;
+            holePx++;
+          }
+        }
+        rowHoleW.push(wct);
+      }
+      const firstHoleRow = rowHoleW.findIndex((v) => v > 0);
+      let lastHoleRow = -1;
+      for (let yy = bh - 1; yy >= 0; yy--) {
+        if (rowHoleW[yy] > 0) {
+          lastHoleRow = yy;
+          break;
+        }
+      }
+      const maxHoleW = Math.max(...rowHoleW, 0);
+      let waistW = Infinity;
+      for (let yy = firstHoleRow + 1; yy < lastHoleRow; yy++) waistW = Math.min(waistW, rowHoleW[yy]);
+      if (!isFinite(waistW)) waistW = maxHoleW;
+      return {
+        holeRatio: holePx / (bw * bh),
+        topFrac: firstHoleRow >= 0 ? firstHoleRow / bh : 1,
+        botFrac: lastHoleRow >= 0 ? lastHoleRow / bh : 0,
+        waistRatio: maxHoleW > 0 ? waistW / maxHoleW : 1,
+      };
+    })();
+
+    // Only trust hole geometry when a real enclosed counter exists (>= 6% of glyph
+    // area). J/K/7/A have no hole -> leave the fast-matcher candidate untouched.
+    if (holeGeom.holeRatio >= 0.06) {
+      const reachesTop = holeGeom.topFrac < 0.2;
+      const reachesBottom = holeGeom.botFrac > 0.85;
+      const pinched = holeGeom.waistRatio <= 0.45;
+      // '8': two stacked holes top-to-bottom with a waist pinch.
+      if (reachesTop && reachesBottom && pinched) return '8';
+      // '6': single hole confined to the lower half.
+      if (!reachesTop && reachesBottom) return '6';
+      // 'Q': single upper hole with a SOLID tail (no bottom hole) AND no waist pinch;
+      // the non-pinch guard stops a bottom-clipped '8' from being misread as 'Q'.
+      if (reachesTop && !reachesBottom && !pinched) return 'Q';
     }
-    // Q -> 8 recovery: the fast template matcher often scores 'Q' highest for an
-    // actual '8' (both are tall closed glyphs). The decisive, resolution-robust
-    // difference is the CENTER WAIST: '8' has a solid horizontal ink crossbar where
-    // its two loops meet (real 8 waist ~0.72), while 'Q' is hollow through the middle
-    // (real Q waist ~0.17, its only lower-mass is the bottom-right tail). The split is
-    // cut at 0.36 (midpoint of the wide 0.17..0.72 gap, biased low so a degraded 8 is
-    // still recovered): a 'Q' candidate whose center is inked is really an '8'.
-    if (cand === 'Q' && midCenterFill >= 0.36) {
+    if (cand === '8') return '8';
+    // Fallback (hole too small / ambiguous geometry): keep the structural midCenterFill
+    // heuristic for the Q-vs-8 case only.
+    if (cand === 'Q' && midCenterFill >= 0.45) {
       return '8';
     }
     if (cand === '6' && urFill >= 0.68) {

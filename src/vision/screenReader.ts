@@ -1,4 +1,5 @@
 import { Card, HeroActionBarState, Position6Max, RoiBox, SeatState, TableSnapshot } from '../types/poker';
+import { recoverDroppedDecimal } from './fastTemplateMatcher';
 import {
   CardReadDebug,
   computeRegionDiff,
@@ -561,6 +562,15 @@ export class ScreenTableReader {
     ]);
     // Protect cachedActionBar from single-frame OCR miss when red turn buttons are still on screen
     const nextBar = actionBarInfo.actionBar;
+
+    // At low capture resolution a sub-euro action-bar amount ("€0.41") can lose its
+    // leading "0.", leaving a bare integer ("41") that is read 100x too large. The big
+    // blind bounds what a single legal wager can be, so recover the dropped decimal.
+    nextBar.callAmount = recoverDroppedDecimal(nextBar.callAmount, options.bigBlind);
+    nextBar.betAmount = recoverDroppedDecimal(nextBar.betAmount, options.bigBlind);
+    if (actionBarInfo.toCall !== null) {
+      actionBarInfo.toCall = recoverDroppedDecimal(actionBarInfo.toCall, options.bigBlind);
+    }
     // IMPORTANT: if the middle button now shows a positive callAmount (`Call €0.20`), NEVER retain stale `canCheck: true`!
     // Conversely, if `nextBar` is `hasTurn: true` with `canFold: true` + `betAction: 'raise'` (`Raise to €X`) while `callAmount` transiently read `null`,
     // only carry over cached `callAmount` (NOT stale `canCheck` when `betAction === 'raise'`!).

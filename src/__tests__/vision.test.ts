@@ -6,7 +6,7 @@ import {
   normalizeRankText,
   parseNumericText,
 } from '../vision/localReader';
-import { reconstructDroppedDecimal } from '../vision/fastTemplateMatcher';
+import { reconstructDroppedDecimal, recoverDroppedDecimal } from '../vision/fastTemplateMatcher';
 import { autoAdaptRoisToFrame, detectTableBounds } from '../vision/autoLayoutDetector';
 import { DEFAULT_6MAX_ROIS } from '../vision/roiPresets';
 import { generateOperationalAdvice } from '../engine/decisionEngine';
@@ -393,5 +393,37 @@ describe('Dropped-decimal reconstruction (€X.XX 2-decimal domain)', () => {
     expect(reconstructDroppedDecimal('0.02')).toBe('0.02');
     expect(reconstructDroppedDecimal('1.86')).toBe('1.86');
     expect(reconstructDroppedDecimal('88.00')).toBe('88.00');
+  });
+});
+
+describe('Table-scale action-bar decimal recovery (recoverDroppedDecimal)', () => {
+  const bb = 0.02; // €0.01/€0.02 micro table
+
+  it('recovers a dropped-decimal Call amount read 100x too large', () => {
+    // Real capture: "Call €0.41" where the "0." was lost -> numeric band yields 41.
+    expect(recoverDroppedDecimal(41, bb)).toBe(0.41);
+    expect(recoverDroppedDecimal(110, bb)).toBe(1.1);
+    expect(recoverDroppedDecimal(250, bb)).toBe(2.5);
+  });
+
+  it('leaves physically-plausible wagers untouched', () => {
+    // A €2 bet (100bb) is legal and must stay €2.
+    expect(recoverDroppedDecimal(2, bb)).toBe(2);
+    expect(recoverDroppedDecimal(1, bb)).toBe(1);
+    expect(recoverDroppedDecimal(3, bb)).toBe(3);
+    expect(recoverDroppedDecimal(0.41, bb)).toBe(0.41);
+  });
+
+  it('never rewrites non-integer amounts or null/zero', () => {
+    expect(recoverDroppedDecimal(4.1, bb)).toBe(4.1);
+    expect(recoverDroppedDecimal(null, bb)).toBeNull();
+    expect(recoverDroppedDecimal(0, bb)).toBe(0);
+  });
+
+  it('scales the plausibility bound with the big blind', () => {
+    // At €1/€2 a bare 200 is a legal €200 (100bb), not €2.
+    expect(recoverDroppedDecimal(200, 2)).toBe(200);
+    // Same 200 at micro stakes is an impossible €200 -> €2.
+    expect(recoverDroppedDecimal(200, bb)).toBe(2);
   });
 });

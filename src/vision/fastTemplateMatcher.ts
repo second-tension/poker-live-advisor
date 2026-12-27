@@ -473,6 +473,25 @@ export function reconstructDroppedDecimal(out: string): string {
   return `${whole}.${frac}`;
 }
 
+/**
+ * Table-scale decimal recovery for action-bar amounts. At low capture resolution the
+ * leading "0." of a sub-euro amount ("€0.41") is sometimes lost, leaving a bare integer
+ * ("41") that reconstructDroppedDecimal keeps as-is because 2-digit integers can be legal
+ * whole-euro amounts. The big blind bounds reality: a clean integer worth more than ~150
+ * big blinds cannot be a single legal wager at a capped-buy-in table, so it is a
+ * dropped-decimal value and is divided back by 100. Non-integers and in-range amounts are
+ * returned unchanged. This is the context clamp that stops the ×100 money error.
+ */
+export function recoverDroppedDecimal(amount: number | null, bigBlind: number): number | null {
+  if (amount === null || !Number.isFinite(amount) || amount <= 0 || !(bigBlind > 0)) return amount;
+  const isCleanInteger = Math.abs(amount - Math.round(amount)) < 1e-9;
+  const maxPlausible = bigBlind * 100 * 1.5;
+  if (isCleanInteger && amount > maxPlausible && amount / 100 <= maxPlausible) {
+    return Number((amount / 100).toFixed(2));
+  }
+  return amount;
+}
+
 export function matchNumericBandFast(
   mask: Uint8Array,
   maskWidth: number,
@@ -536,6 +555,10 @@ export function matchNumericBandFast(
     const relH = sh / bh;
     return relTop >= 0.48 && relH <= 0.48 && sw <= Math.max(8, Math.round(bh * 0.48));
   };
+  if ((globalThis as { __NUM_DEBUG__?: boolean }).__NUM_DEBUG__) {
+    // eslint-disable-next-line no-console
+    console.log(`        [SEG count=${segs.length} boxes=${segs.map((s) => `${s.x0 - box.x0}..${s.x1 - box.x0}(w${s.x1 - s.x0 + 1},h${s.y1 - s.y0 + 1})`).join(' ')} dots=${segs.map((s) => (isDotSeg(s) ? 'D' : '-')).join('')} bw=${bw} bh=${bh}]`);
+  }
 
   // Detect leading currency glyph (`€`, `$`, `£`) when pattern is `[currency] [digit] [dot] [digit]...`!
   let startIdx = 0;
@@ -589,9 +612,11 @@ export function matchNumericBandFast(
     }
   }
 
-  let out = '';
-  let minCharScore = 1.0;
-  let digitCount = 0;
+  // Collect recognized tokens (digits + dots) with their x-position, then anchor the
+  // final amount on the decimal point. This makes the read robust to label/currency
+  // leak ("Pot:", "Contributed:", "€") bleeding into the band: we keep only the
+  // rightmost well-formed currency run instead of concatenating every segment.
+  const tokens: Array<{ ch: string; isDot: boolean; score: number; x0: number; genuine: boolean }> = [];
 
   // Also detect `€` vs `0`: if `0` is matched with `bestScore >= 0.76`, check internal closed-loop / horizontal symmetry for `0` vs `6`/`8`/`9`!
   // On `0`: top-right quadrant AND bottom-left quadrant are symmetric (unlike `6` which has open top-right, or `9` which has open bottom-left, or `8` which has pinched center waist!).
@@ -600,7 +625,7 @@ export function matchNumericBandFast(
     const sh = s.y1 - s.y0 + 1;
 
     if (isDotSeg(s)) {
-      if (digitCount > 0 && !out.includes('.')) out += '.';
+      if (tokens.length > 0) tokens.push({ ch: '.', isDot: true, score: 1, x0: s.x0, genuine: false });
       continue;
     }
 
@@ -608,6 +633,29 @@ export function matchNumericBandFast(
     if (relH < 0.45) continue;
 
     const sample = resampleMask(mask, maskWidth, s);
+    const sw = s.x1 - s.x0 + 1;
+
+    // Structural '1' detector. PokerStars renders '1' as a thin vertical stroke whose
+    // original aspect ratio (w/h ~0.3) is far narrower than any other digit. Forcing it
+    // into the 16x22 template grid distorts it so it scores poorly (often < 0.56 as '7'),
+    // which was making every €0.1x / €1.xx amount unreadable on the fast path. Detect it
+    // directly: a narrow glyph that is a near-continuous vertical bar is a '1'.
+    const isStructuralOne = (() => {
+      if (sample.aspectRatio > 0.5) return false;
+      let rowsWithCenterInk = 0;
+      for (let ty = 2; ty < TEMPLATE_H - 2; ty++) {
+        let ink = false;
+        for (let tx = 4; tx <= 11; tx++) {
+          if (sample.bitmap[ty * TEMPLATE_W + tx]) {
+            ink = true;
+            break;
+          }
+        }
+        if (ink) rowsWithCenterInk++;
+      }
+      return rowsWithCenterInk >= TEMPLATE_H - 6;
+    })();
+
     let bestChar = '';
     let bestScore = 0;
     for (const tpl of templates) {
@@ -633,12 +681,35 @@ export function matchNumericBandFast(
       }
     }
 
+    if (isStructuralOne && bestChar !== '1') {
+      bestChar = '1';
+      bestScore = Math.max(bestScore, 0.75);
+    }
+
+    // A genuine '1' is a THIN vertical stroke (structuralOne, aspect ~0.3). A WIDE glyph
+    // that only weakly matches the '1' template is almost always the '€' sign (open right
+    // side, horizontal bars) bleeding in from the label — force it below threshold so it
+    // is dropped as junk instead of inflating the amount 10x ("€0.10" -> "10.10").
+    if (bestChar === '1' && !isStructuralOne && sample.aspectRatio > 0.5 && bestScore < 0.72) {
+      bestScore = 0;
+    }
+
+    if ((globalThis as { __NUM_DEBUG__?: boolean }).__NUM_DEBUG__) {
+      // eslint-disable-next-line no-console
+      console.log(`          seg[${idx}] x=${s.x0 - box.x0}..${s.x1 - box.x0} w=${sw} ar=${sample.aspectRatio.toFixed(2)} one=${isStructuralOne} -> '${bestChar}' score=${bestScore.toFixed(2)} startIdx=${startIdx}`);
+    }
+
     if (idx === startIdx && segs.length - startIdx >= 4 && bestScore < 0.78) {
       continue;
     }
 
     if (bestScore < 0.56) {
-      return null;
+      // A low-scoring segment is label/currency leak ("Pot:", "€", "Contributed:") that
+      // bled into the band. Drop any tokens collected so far and restart the run after
+      // it: the real right-aligned amount lies to the RIGHT of the junk. The final
+      // strict /^\d+(\.\d{1,2})?$/ check still rejects anything malformed.
+      tokens.length = 0;
+      continue;
     }
 
     // Disambiguate '0' vs '6'/'8'/'9' on tiny low-res currencies (€0.20, €0.02):
@@ -669,11 +740,58 @@ export function matchNumericBandFast(
       }
     }
 
-    out += bestChar;
-    digitCount++;
-    if (bestScore < minCharScore) minCharScore = bestScore;
+    // A "genuine" digit is a WIDE glyph that confidently matches a digit template.
+    // Thin vertical strokes ('1'/structuralOne) are intentionally NOT genuine: the
+    // letters l/I/i/t/j in words like "Fold"/"All In" produce the same thin strokes,
+    // so a run made ONLY of thin strokes must be rejected as a non-number.
+    const genuine = !isStructuralOne && sample.aspectRatio > 0.45 && bestScore >= 0.62;
+    tokens.push({ ch: bestChar, isDot: false, score: bestScore, x0: s.x0, genuine });
   }
 
+  // Drop a trailing orphan dot ("12." -> "12").
+  while (tokens.length > 0 && tokens[tokens.length - 1].isDot) tokens.pop();
+  if (tokens.length === 0) return null;
+
+  // Decimal anchor: PokerStars amounts are "<int>.<2 digits>". If a dot is present,
+  // keep the integer run immediately LEFT of the LAST dot plus exactly its 2 fractional
+  // digits, discarding anything further left (residual label/currency leak). Without a
+  // dot, keep the contiguous digit run.
+  let chosen = tokens;
+  const lastDotIdx = tokens.map((t) => t.isDot).lastIndexOf(true);
+  if (lastDotIdx >= 0) {
+    let intStart = lastDotIdx;
+    while (intStart - 1 >= 0 && !tokens[intStart - 1].isDot) intStart--;
+    const fracEnd = Math.min(tokens.length, lastDotIdx + 3);
+    chosen = tokens.slice(intStart, fracEnd);
+  }
+
+  let out = chosen
+    .map((t) => t.ch)
+    .join('')
+    .replace(/\.+/g, '.');
+  const minCharScore = Math.min(...chosen.filter((t) => !t.isDot).map((t) => t.score), 1);
+  const digitCount = chosen.filter((t) => !t.isDot).length;
+  const genuineCount = chosen.filter((t) => t.genuine).length;
+
+  // Reject word-glyph runs masquerading as numbers. Words like "All In" / "Fold" turn
+  // their thin strokes (A,l,l,I,n) into a string of '1's plus the odd weak digit, e.g.
+  // "All In" -> "1110". A genuine amount is mostly solid, wide, high-confidence digits:
+  //  - at least one genuine digit, and
+  //  - when 3+ digits are present, genuine digits must be the MAJORITY (thin '1's that
+  //    are really letters can only be a minority of a real amount like "1.11").
+  const thinCount = digitCount - genuineCount;
+  if (genuineCount === 0 || (digitCount >= 3 && genuineCount <= thinCount)) {
+    if ((globalThis as { __NUM_DEBUG__?: boolean }).__NUM_DEBUG__) {
+      // eslint-disable-next-line no-console
+      console.log(`        [FAST reject: weak-digit run "${chosen.map((t) => t.ch).join('')}" genuine=${genuineCount}/${digitCount}]`);
+    }
+    return null;
+  }
+
+  if ((globalThis as { __NUM_DEBUG__?: boolean }).__NUM_DEBUG__) {
+    // eslint-disable-next-line no-console
+    console.log(`        [FAST segs=${segs.length} startIdx=${startIdx} tokens="${tokens.map((t) => t.ch).join('')}" out="${out}" digitCount=${digitCount} minScore=${minCharScore.toFixed(2)}]`);
+  }
   if (digitCount === 0) return null;
   out = reconstructDroppedDecimal(out);
   if (!/^\d+(?:\.\d{1,2})?$/.test(out)) return null;

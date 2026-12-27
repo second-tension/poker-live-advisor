@@ -26,7 +26,25 @@ Repository-specific knowledge for the vision/advice pipeline. Keep concise and c
 - `readPokerStarsActionBar` reconciles from button layout:
   Call-with-amount OR (no free Check + Fold) => RAISE; free Check => BET.
 - Red shortcut pills (Min / 3BB / 1/2 / Pot / Max) share the button red and must be
-  filtered by height/position (`isShortShortcutPill`).
+  filtered out. Primary discriminator is BOTTOM-ALIGNMENT: the 3 main action buttons
+  share the same bottom edge at the zone floor; the sizing pills float higher. See
+  `isBottomAligned` (bb.y1 within `bottomBand` of `maxBtnY1`) plus `isShortShortcutPill`.
+- Validate action-bar reads on `.refshots/cropped/*` (table-window-only, faithful to a
+  live capture), NOT the full composite `.refshots/*` (overlay + sparse text mask).
+  Red-button shots: ev00212_1 (Fold|Check|Bet €0.02), ev00355_6 / ev00440_11
+  (Fold|Call €0.41|Raise to All In).
+
+## Numeric reads: money-safety guards (fastTemplateMatcher.matchNumericBandFast)
+- Word glyphs masquerade as numbers: thin strokes in "Fold"/"All In" (l, I, i) match '1',
+  so "All In" => "1110" and "Fold" => "1.11". This is a money-losing hallucination
+  (phantom raise amount). Guard: track `genuine` digits (wide glyph, aspectRatio > 0.45,
+  score >= 0.62; structural '1' is never genuine). Reject a run with no genuine digit, or
+  with 3+ digits where genuine digits are not the majority.
+- Dropped decimal at low res: "€0.41" loses the leading "0." => bare "41" (read 100x too
+  large). `reconstructDroppedDecimal` can't fix 2-digit integers (they can be real whole
+  euros). The table-scale clamp `recoverDroppedDecimal(amount, bigBlind)` divides back a
+  clean integer worth > ~150bb by 100. Applied in `screenReader` to callAmount/betAmount/
+  toCall (bigBlind is available there, not inside the raw reader).
 
 ## Target table skin (observed real screenshots)
 - PokerStars .it skins (e.g. "Ebella VI", "Benda VI"), 6-max, blinds €0.01/€0.02.
