@@ -654,9 +654,16 @@ export class ScreenTableReader {
         }
       }
     }
+    // A stack read far beyond anything buyable/winnable at this blind level is a gross
+    // misread (e.g. €0.84 -> €91.88). Reject it and keep the previous cached value instead
+    // of surfacing an inflated stack. The bound is BB-anchored so it holds even when other
+    // numbers on the frame are corrupted by the same artifact.
+    const stackCeiling = options.bigBlind * 1500;
     for (const r of stackResults) {
       if (r.seatIndex !== undefined && r.val !== null) {
-        this.cachedStacks[r.seatIndex] = r.val;
+        if (r.val <= stackCeiling) {
+          this.cachedStacks[r.seatIndex] = r.val;
+        }
       }
     }
 
@@ -852,7 +859,19 @@ export class ScreenTableReader {
         seats.reduce((acc, s) => acc + s.bet, 0),
       ).toFixed(2),
     );
-    void potFallback;
+
+    // Universal POT sanity pass. The pot can never exceed the chips physically in play.
+    // A pot read far above that is a gross misread (e.g. "€0.03" glyph-read as "88"); left
+    // unchecked it inflates every downstream number (call/raise sizing) AND makes the
+    // engine fold almost everything because toCall/pot-odds blow up. The ONLY fully
+    // trustworthy scale is the big blind the user configured (shown on the table), so the
+    // ceiling is anchored to it and stays valid even when stacks/bets are themselves
+    // poisoned by the same misread. 6 seats × a generous 250bb cap bounds any legal pot.
+    // When the pot is impossible we fall back to the chips actually wagered this street
+    // (blinds + observed bets), which is far closer to truth than a divided-by-100 guess.
+    if (this.cachedPot !== null && this.cachedPot > options.bigBlind * 250 * 6 + 0.01) {
+      this.cachedPot = potFallback;
+    }
 
     const snapshot: TableSnapshot = {
       timestamp: Date.now(),

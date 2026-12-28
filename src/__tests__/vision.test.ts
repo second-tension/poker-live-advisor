@@ -396,6 +396,65 @@ describe('Dropped-decimal reconstruction (€X.XX 2-decimal domain)', () => {
   });
 });
 
+describe('Speculative preflop must not over-fold premium pairs (JJ scenario)', () => {
+  // Real screen: Hero JJ in the blinds facing a raise at €0.01/€0.02. With SANE amounts
+  // the advisor must CALL or RAISE a served pair of Jacks — never FOLD. (The observed
+  // "too many folds" came from a poisoned pot/toCall of €88 that blew up pot-odds.)
+  const jjSnapshot: TableSnapshot = {
+    timestamp: Date.now(),
+    handNumber: 20,
+    smallBlind: 0.01,
+    bigBlind: 0.02,
+    pot: 0.03,
+    heroCards: [
+      { rank: 'J', suit: 'h' },
+      { rank: 'J', suit: 'c' },
+    ],
+    boardCards: [],
+    dealerSeat: 3,
+    seats: [
+      { seatIndex: 0, name: 'Hero', stack: 0.84, bet: 0.02, inHand: true, isHero: true, isDealer: false, isActiveTurn: true, hasActedThisStreet: false, position: 'BB' },
+      { seatIndex: 1, name: 'Seat 2', stack: 2.17, bet: 0.08, inHand: true, isHero: false, isDealer: false, isActiveTurn: false, hasActedThisStreet: true, position: 'MP', lastAction: 'raise' },
+    ],
+    actionBar: {
+      hasTurn: true,
+      isBlack: false,
+      canFold: true,
+      canCheck: false,
+      callAmount: 0.06,
+      betAction: 'raise',
+      betAmount: 0.18,
+      labels: ['Fold', 'Call 0.06', 'Raise to 0.18'],
+    },
+    source: 'screen',
+  };
+
+  it('calls or raises JJ facing a raise in speculative mode', () => {
+    const advice = generateOperationalAdvice({
+      snapshot: jjSnapshot,
+      street: 'preflop',
+      actions: [
+        {
+          id: 'a1',
+          timestamp: Date.now(),
+          street: 'preflop',
+          seatIndex: 1,
+          playerName: 'Seat 2',
+          position: 'MP',
+          action: 'raise',
+          amount: 0.08,
+          amountBB: 4,
+          potAfter: 0.11,
+        },
+      ],
+      opponentStats: new Map(),
+      strategyMode: 'speculative',
+    });
+    expect(advice.action).not.toBe('FOLD');
+    expect(['CALL', 'RAISE', 'ALL-IN']).toContain(advice.action);
+  });
+});
+
 describe('Table-scale action-bar decimal recovery (recoverDroppedDecimal)', () => {
   const bb = 0.02; // €0.01/€0.02 micro table
 

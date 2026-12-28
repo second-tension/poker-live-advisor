@@ -46,6 +46,24 @@ Repository-specific knowledge for the vision/advice pipeline. Keep concise and c
   clean integer worth > ~150bb by 100. Applied in `screenReader` to callAmount/betAmount/
   toCall (bigBlind is available there, not inside the raw reader).
 
+## Cascade failure: one bad number poisons everything (pot/stack sanity, screenReader)
+- Symptom seen in the advisor panel: Pot €88.00 (real €0.03), Seat RAISE €88, Call/Raise
+  €88, sizing 80.1/40, Hero stack €91.88 (real €0.84). A SINGLE gross misread ("€0.03"
+  glyph-read as "88") propagates because call/raise sizing is derived from the pot, AND it
+  makes the engine fold almost everything (huge toCall => pot-odds blow up => every
+  `toCall <= bb*N` preflop gate fails). "Wrong amounts" and "too many folds" are the SAME
+  bug. ALWAYS suspect a cascade before touching the strategy ranges.
+- The ONLY trustworthy scale is the user-configured big blind (stacks/bets can be poisoned
+  by the same artifact, so never anchor sanity checks to them). Sanity passes in
+  `scanFrame`:
+  - Stack: reject a read > `bigBlind*1500` (keep previous cached value).
+  - Pot: if > `bigBlind*250*6`, fall back to `potFallback` (blinds + summed observed
+    bets), NOT a /100 guess — the pot's true value is the chips actually wagered.
+- Regression test: "Speculative preflop must not over-fold premium pairs (JJ scenario)"
+  proves JJ facing a raise at €0.01/€0.02 with SANE amounts => CALL/RAISE, never FOLD.
+- Root-cause glyph fix (why €0.03 -> 88) needs the REAL pixels of the offending frame;
+  the sanity passes above are the safety net that stops the misread from costing money.
+
 ## Target table skin (observed real screenshots)
 - PokerStars .it skins (e.g. "Ebella VI", "Benda VI"), 6-max, blinds €0.01/€0.02.
 - 2-color deck (red hearts/diamonds, black spades/clubs). NOT 4-color.
